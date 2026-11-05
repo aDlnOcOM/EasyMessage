@@ -1,0 +1,15 @@
+.venv/
+.python/
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+data/
+.profiles/
+*.log
+dist/
+build/
+
