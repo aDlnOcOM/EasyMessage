@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+import runpy
 import shutil
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.1.0-alpha.1"
+VERSION = runpy.run_path(str(ROOT / "src/easymessage/__init__.py"))["__version__"]
 
 
 def archive(folder: Path, destination: Path) -> None:
@@ -35,7 +36,7 @@ def main() -> None:
         ("SECURITY.md", "SECURITY.md"),
         ("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
         ("docs/VALIDATION.md", "VALIDATION.md"),
-        ("docs/releases/v0.1.0-alpha.1.md", "RELEASE_NOTES.md"),
+        (f"docs/releases/v{VERSION}.md", "RELEASE_NOTES.md"),
     ]:
         shutil.copy2(ROOT / source, folder / name)
     shutil.copytree(ROOT / "docs", folder / "docs", dirs_exist_ok=True)
@@ -79,7 +80,8 @@ def main() -> None:
         hashes.append(f"{digest}  {path.name}\n")
         logger.info("Prepared %s (%.1f MB)", path.name, path.stat().st_size / 1024**2)
     (releases / "SHA256SUMS.txt").write_text("".join(hashes), encoding="ascii")
-    shutil.copy2(ROOT / "docs/releases/v0.1.0-alpha.1.md", releases / "RELEASE_NOTES.md")
+    (releases / f"SHA256SUMS-{VERSION}.txt").write_text("".join(hashes), encoding="ascii")
+    shutil.copy2(ROOT / f"docs/releases/v{VERSION}.md", releases / "RELEASE_NOTES.md")
 
 
 if __name__ == "__main__":
