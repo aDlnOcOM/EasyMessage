@@ -2,9 +2,11 @@
 
 import hashlib
 import os
+import shutil
 import sqlite3
 import threading
 import uuid
+from collections.abc import Iterator
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,7 @@ from nacl.exceptions import CryptoError
 from nacl.secret import SecretBox
 
 from easymessage.audio import AudioSettings
+from easymessage.limits import ReceiveLimitError
 from easymessage.models import (
     MAX_FILE_SIZE,
     Contact,
@@ -38,6 +41,8 @@ class Store:
         self.blobs.mkdir(exist_ok=True)
         self._box = SecretBox(key)
         self._lock = threading.RLock()
+        self._inbox_usage: dict[str, tuple[int, int]] | None = None
+        self._outbox: dict[str, Message] | None = None
         self._db = sqlite3.connect(folder / "history.sqlite3", check_same_thread=False)
         with self._db:
             self._db.execute("PRAGMA journal_mode=WAL")
@@ -95,19 +100,54 @@ class Store:
 
     def save_message(self, message: Message) -> None:
         """Persist a message and its current delivery status."""
-        self._bind_attachment(message)
-        self._put("message", message.id, asdict(message), message.peer_id)
+        with self._lock:
+            self._bind_attachment(message)
+            self._put("message", message.id, asdict(message), message.peer_id)
+            self._update_outbox(message)
+            if not message.outgoing:
+                self._inbox_usage = None
 
     def _bind_attachment(self, message: Message) -> None:
         if message.blob_id:
             data = self.read_blob(message.blob_id, message.content_hash)
             message.content_hash = hashlib.sha256(data).hexdigest()
 
-    def receive(self, message: Message) -> bool:
+    def _inbox_cost(self, message: Message) -> int:
+        metadata = asdict(message)
+        if message.kind in {"file", "image"}:
+            metadata["blob_id"] = "0" * 36
+            metadata["content_hash"] = "0" * 64
+        return message.size + len(canonical(metadata)) + 512
+
+    def _check_inbox_quota(self, message: Message) -> dict[str, tuple[int, int]]:
+        if self._inbox_usage is None:
+            self._inbox_usage = {}
+            for stored in self._iter_messages():
+                if not stored.outgoing:
+                    count, size = self._inbox_usage.get(stored.peer_id, (0, 0))
+                    self._inbox_usage[stored.peer_id] = count + 1, size + self._inbox_cost(stored)
+        usage = self._inbox_usage
+        settings = self.settings()
+        count, size = usage.get(message.peer_id, (0, 0))
+        cost = self._inbox_cost(message)
+        if (
+            count + 1 > settings.inbox_peer_messages
+            or size + cost > settings.inbox_peer_mib * 1024**2
+            or sum(value[0] for value in usage.values()) + 1 > settings.inbox_total_messages
+            or sum(value[1] for value in usage.values()) + cost > settings.inbox_total_mib * 1024**2
+        ):
+            raise ReceiveLimitError(
+                "Достигнут лимит входящей истории. Измените лимиты в настройках."
+            )
+        if shutil.disk_usage(self.folder).free < cost + 64 * 1024**2:
+            raise ReceiveLimitError(
+                "Недостаточно места для входящих данных: оставьте 64 МиБ свободными."
+            )
+        return usage
+
+    def receive(self, message: Message, attachment: bytes | None = None) -> bool:
         """Commit a received message once; retransmissions are acknowledged again."""
-        self._bind_attachment(message)
-        sealed = self._seal("message", message.id, asdict(message))
-        with self._lock, self._db:
+        with self._lock:
             existing = self.message(message.id)
             if existing:
                 if any(
@@ -124,17 +164,103 @@ class Store:
                 ):
                     raise ValueError("Конфликт идентификаторов сообщений")
                 return False
-            cursor = self._db.execute(
-                "INSERT OR IGNORE INTO records VALUES ('message', ?, ?, ?)",
-                (message.id, message.peer_id, sealed),
-            )
-            return cursor.rowcount == 1
+            usage = self._check_inbox_quota(message)
+            owned_blob = ""
+            try:
+                if attachment is not None:
+                    if message.size != len(attachment):
+                        raise ValueError("Недопустимый размер вложения")
+                    owned_blob = message.blob_id = self.save_blob(attachment)
+                self._bind_attachment(message)
+                sealed = self._seal("message", message.id, asdict(message))
+                with self._db:
+                    self._db.execute(
+                        "INSERT INTO records VALUES ('message', ?, ?, ?)",
+                        (message.id, message.peer_id, sealed),
+                    )
+            except Exception:
+                if owned_blob:
+                    self.discard_blob(owned_blob)
+                raise
+            count, size = usage.get(message.peer_id, (0, 0))
+            usage[message.peer_id] = count + 1, size + self._inbox_cost(message)
+            return True
 
     def messages(self, peer: str | None = None) -> list[Message]:
         """Return history in local chronological order."""
-        return sorted(
-            (Message(**data) for data in self._list("message", peer)), key=lambda m: m.created
-        )
+        return sorted(self._iter_messages(peer), key=lambda m: m.created)
+
+    def _iter_messages(
+        self,
+        peer: str | None = None,
+        *,
+        newest_first: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> Iterator[Message]:
+        sql = "SELECT id, peer, payload FROM records WHERE kind='message'"
+        parameters: list[Any] = []
+        if peer is not None:
+            sql += " AND peer=?"
+            parameters.append(peer)
+        sql += " ORDER BY rowid DESC" if newest_first else " ORDER BY rowid"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            parameters.extend((limit, offset))
+        with self._lock:
+            cursor = self._db.execute(sql, parameters)
+            try:
+                for key, indexed_peer, payload in cursor:
+                    message = Message(**self._open("message", key, payload))
+                    if message.peer_id != indexed_peer:
+                        raise ValueError("Индекс собеседника в истории подменён")
+                    yield message
+            finally:
+                cursor.close()
+
+    def message_page(self, peer: str, offset: int = 0, query: str = "") -> list[Message]:
+        """Load at most 100 messages, streaming encrypted search without retaining all history."""
+        if offset < 0:
+            raise ValueError("Недопустимая страница истории")
+        if not query:
+            messages = list(self._iter_messages(peer, newest_first=True, limit=100, offset=offset))
+        else:
+            messages = []
+            skipped = 0
+            for message in self._iter_messages(peer, newest_first=True):
+                if query.casefold() not in (message.text + " " + message.filename).casefold():
+                    continue
+                if skipped < offset:
+                    skipped += 1
+                    continue
+                messages.append(message)
+                if len(messages) == 100:
+                    break
+        return sorted(reversed(messages), key=lambda m: m.created)
+
+    def latest_messages(self) -> list[Message]:
+        """Read one summary per contact instead of decrypting the entire history on updates."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, peer, payload FROM records WHERE rowid IN "
+                "(SELECT MAX(rowid) FROM records WHERE kind='message' GROUP BY peer)"
+            ).fetchall()
+            result = []
+            for key, peer, payload in rows:
+                message = Message(**self._open("message", key, payload))
+                if message.peer_id != peer:
+                    raise ValueError("Индекс собеседника в истории подменён")
+                result.append(message)
+            return result
+
+    def message_count(self, peer: str) -> int:
+        """Return the indexed history count for navigation, never for security quotas."""
+        with self._lock:
+            return int(
+                self._db.execute(
+                    "SELECT COUNT(*) FROM records WHERE kind='message' AND peer=?", (peer,)
+                ).fetchone()[0]
+            )
 
     def message(self, message_id: str) -> Message | None:
         """Look up one authenticated record by its opaque message ID."""
@@ -151,7 +277,24 @@ class Store:
 
     def pending(self, peer: str) -> list[Message]:
         """Return durable messages that have no authenticated delivery acknowledgement."""
-        return [m for m in self.messages(peer) if m.outgoing and m.status == "queued"]
+        with self._lock:
+            if self._outbox is None:
+                self._outbox = {
+                    message.id: message
+                    for message in self._iter_messages()
+                    if message.outgoing and message.status == "queued"
+                }
+            return sorted(
+                (replace(message) for message in self._outbox.values() if message.peer_id == peer),
+                key=lambda m: m.created,
+            )
+
+    def _update_outbox(self, message: Message) -> None:
+        if self._outbox is not None:
+            if message.outgoing and message.status == "queued":
+                self._outbox[message.id] = replace(message)
+            else:
+                self._outbox.pop(message.id, None)
 
     def fail_attachment(self, message_id: str) -> None:
         """Keep an unavailable outgoing file in history without blocking other messages."""
@@ -160,6 +303,7 @@ class Store:
             if message and message.outgoing and message.status == "queued":
                 message.status = "failed"
                 self._put("message", message.id, asdict(message), message.peer_id)
+                self._update_outbox(message)
 
     def acknowledge(self, peer: str, message_id: str) -> bool:
         """Mark only an outgoing message for this authenticated peer as delivered."""
@@ -177,6 +321,7 @@ class Store:
                 return False
             message.status = "delivered"
             self._put("message", message.id, asdict(message), message.peer_id)
+            self._update_outbox(message)
             return True
 
     def save_blob(self, data: bytes) -> str:
@@ -225,7 +370,7 @@ class Store:
     def upgrade_attachments(self) -> bool:
         """Bind legacy attachments to their IDs and authenticated message records."""
         complete = True
-        for message in self.messages():
+        for message in self._iter_messages():
             if not message.blob_id or message.content_hash:
                 continue
             try:

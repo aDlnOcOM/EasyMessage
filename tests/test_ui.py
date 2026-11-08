@@ -1,25 +1,31 @@
 """Native UI actions preserve drafts, queue messages and require explicit key verification."""
 
+import asyncio
 import os
 import socket
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+import uuid
+from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from nacl.signing import SigningKey
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton
 
 from easymessage.app import seed_demo
 from easymessage.crypto import Identity
 from easymessage.models import Contact, NetworkSettings
 from easymessage.storage import Store
 from easymessage.ui.dialogs import ContactDialog, VerifyDialog
+from easymessage.ui.file_dialog import choose_file
 from easymessage.ui.profile_editor import ProfileEditor
 from easymessage.ui.profile_widgets import AvatarCropDialog, normalize_avatar, read_avatar_source
 from easymessage.ui.theme import STYLESHEET
@@ -79,6 +85,109 @@ def test_key_verification_requires_manual_comparison(window: MainWindow) -> None
     dialog.confirm.setChecked(True)
     assert confirm_button.isEnabled()
     assert not contact.verified  # Merely opening the dialog never changes trust.
+
+
+def test_file_picker_keeps_timers_running_and_cancel_does_nothing(window: MainWindow) -> None:
+    chosen: list[Path] = []
+    dialog = choose_file(window, "Выбрать файл", chosen.append)
+    assert dialog.parent() is window
+    assert not dialog.testOption(QFileDialog.Option.DontUseNativeDialog)
+    assert not QApplication.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
+    ticks: list[bool] = []
+    timer = QTimer(window)
+    timer.setInterval(10)
+    timer.timeout.connect(lambda: ticks.append(True))
+    timer.start()
+    QTest.qWait(70)
+    timer.stop()
+    assert ticks and dialog.isVisible()
+    dialog.reject()
+    assert chosen == []
+
+
+def test_file_picker_returns_only_confirmed_local_file(window: MainWindow, tmp_path: Path) -> None:
+    path = tmp_path / "chosen.png"
+    path.write_bytes(b"image bytes are validated after selection")
+    chosen: list[Path] = []
+    dialog = choose_file(window, "Фото профиля", chosen.append)
+    dialog.selectFile(str(path))
+    assert chosen == []
+    dialog.accept()
+    assert chosen == [path]
+
+
+@pytest.mark.parametrize("accept", [False, True])
+def test_save_picker_decrypts_only_after_confirmation(
+    window: MainWindow, tmp_path: Path, accept: bool
+) -> None:
+    from easymessage.models import Message
+
+    data = b"private attachment"
+    message = Message(
+        "peer", kind="file", filename="attachment.txt", blob_id=window.store.save_blob(data)
+    )
+    destination = tmp_path / "plaintext.txt"
+    window.save_attachment(message)
+    dialog = window.findChild(QFileDialog)
+    assert dialog is not None
+    assert dialog.acceptMode() == QFileDialog.AcceptMode.AcceptSave
+    assert not dialog.testOption(QFileDialog.Option.DontConfirmOverwrite)
+    dialog.selectFile(str(destination))
+    assert not destination.exists()
+    if accept:
+        dialog.accept()
+        assert destination.read_bytes() == data
+    else:
+        dialog.reject()
+        assert not destination.exists()
+
+
+def test_attachment_picker_keeps_original_recipient(
+    window: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    callbacks: list[Callable[[Path], None]] = []
+
+    def open_picker(parent: object, title: str, selected: Callable[[Path], None]) -> None:
+        callbacks.append(selected)
+
+    def submit(coroutine: Coroutine[Any, Any, Any]) -> None:
+        asyncio.run(coroutine)
+
+    queue_file = AsyncMock()
+    window.contact_list.setCurrentRow(0)
+    original_peer = window.peer
+    monkeypatch.setattr("easymessage.ui.window.choose_file", open_picker)
+    monkeypatch.setattr(
+        window,
+        "bridge",
+        SimpleNamespace(
+            engine=SimpleNamespace(queue_file=queue_file),
+            submit=submit,
+        ),
+    )
+    window.attach_file()
+    window.contact_list.setCurrentRow(1)
+    callbacks[0](tmp_path / "file.txt")
+    queue_file.assert_awaited_once_with(original_peer, tmp_path / "file.txt")
+
+
+def test_avatar_picker_loads_photo_only_after_selection(
+    window: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    editor = ProfileEditor(window.store.profile(), window.identity.public_key, window)
+    loaded: list[Path] = []
+    monkeypatch.setattr(editor, "load_avatar", loaded.append)
+    editor.choose_avatar()
+    dialog = editor.findChild(QFileDialog)
+    assert dialog is not None
+    assert "*.webp" in dialog.nameFilters()[0]
+    assert loaded == []
+    path = tmp_path / "avatar.png"
+    path.write_bytes(b"chosen photo")
+    dialog.selectFile(str(path))
+    dialog.accept()
+    assert loaded == [path]
+    editor.reject()
 
 
 def test_import_card_rejects_self_and_bad_data(window: MainWindow) -> None:
@@ -203,13 +312,118 @@ def test_history_update_preserves_reading_position(window: MainWindow, app: QApp
     for index in range(35):
         window.store.save_message(Message(window.peer, text=f"message {index}"))
     window._event("changed", window.peer)
-    QTest.qWait(180)
     scroll = window.message_scroll.verticalScrollBar()
+    deadline = time.monotonic() + 3
+    while (
+        not scroll.maximum() or scroll.value() != scroll.maximum()
+    ) and time.monotonic() < deadline:
+        QTest.qWait(20)
     assert scroll.maximum() > 0
     scroll.setValue(80)
     window._event("changed", window.peer)
-    QTest.qWait(180)
+    QTest.qWait(300)
     assert scroll.value() == 80
+
+
+def test_queued_active_event_cannot_restart_capture_after_local_hangup(
+    window: MainWindow, app: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Events(QObject):
+        event = Signal(str, object)
+
+    started: list[str] = []
+    leases: list[str | None] = []
+
+    def start(mode: str) -> None:
+        started.append(mode)
+        window.audio.mode = mode
+
+    def submit(coroutine: Coroutine[Any, Any, Any]) -> None:
+        coroutine.close()  # The network hangup is deliberately delayed.
+
+    monkeypatch.setattr(window.audio, "start", start)
+    monkeypatch.setattr(
+        window,
+        "bridge",
+        SimpleNamespace(
+            engine=SimpleNamespace(voice=SimpleNamespace(hangup=AsyncMock())),
+            submit=submit,
+            set_audio_call=leases.append,
+        ),
+    )
+    events = Events()
+    events.event.connect(window._event, Qt.ConnectionType.QueuedConnection)
+    call = {"id": str(uuid.uuid4()), "peer": "peer", "state": "outgoing", "incoming": False}
+    window._event("call", call)
+    window._event("call", {**call, "state": "connecting"})
+    events.event.emit("call", {**call, "state": "active"})
+    window.hangup_call()
+    app.processEvents()
+    assert started == [] and window.audio.mode == "idle"
+    assert window.call_data is None and leases[-1] is None
+    newer = {**call, "id": str(uuid.uuid4())}
+    window._event("call", newer)
+    window._event("call", {**newer, "state": "active"})
+    assert started == ["call"] and window.audio.mode == "call"
+    window._event("call", {**call, "state": "ended"})
+    assert (
+        window.audio.mode == "call" and window.call_data and window.call_data["id"] == newer["id"]
+    )
+
+
+def test_old_audio_packets_cannot_enter_a_new_call(window: MainWindow) -> None:
+    from easymessage.ui.bridge import Bridge
+    from easymessage.voice import Call
+
+    bridge = Bridge(window.identity, window.store)
+    old_id, new_id = str(uuid.uuid4()), str(uuid.uuid4())
+    try:
+        bridge.engine.voice.current = Call("peer", old_id, os.urandom(32), False, "active")
+        bridge.set_audio_call(old_id)
+        bridge._receive("voice_packet", b"old audio")
+        bridge.set_audio_call(new_id)
+        assert bridge.take_voice_packets() == []
+        bridge.engine.voice.current = Call("peer", new_id, os.urandom(32), False, "active")
+        bridge._queue_voice_packet(old_id, b"stale captured audio")
+        assert bridge.engine.voice.current.packets.empty()
+        bridge._queue_voice_packet(new_id, b"current audio")
+        assert bridge.engine.voice.current.packets.qsize() == 1
+        bridge.set_audio_call(None)
+        bridge._queue_voice_packet(new_id, b"captured before local cancellation")
+        assert bridge.engine.voice.current.packets.qsize() == 1
+    finally:
+        bridge.loop.close()
+
+
+def test_history_updates_are_coalesced(window: MainWindow, monkeypatch: pytest.MonkeyPatch) -> None:
+    refreshed: list[bool] = []
+    monkeypatch.setattr(window, "_refresh_contacts", lambda: refreshed.append(True))
+    for _ in range(20):
+        window._event("changed", None)
+    assert not refreshed
+    QTest.qWait(200)
+    assert refreshed == [True]
+
+
+def test_history_paging_keeps_widget_count_bounded(window: MainWindow) -> None:
+    from easymessage.models import Message
+
+    window.contact_list.setCurrentRow(0)
+    assert window.peer
+    for index in range(250):
+        window.store.save_message(Message(window.peer, text=f"item {index:03}"))
+    window._render_messages()
+    assert window.message_layout.count() < 110
+    assert window.older_messages.isEnabled()
+    window._change_page(100)
+    assert window._history_offset == 100 and window.message_layout.count() < 110
+    generation = window._render_generation
+    window._event("received", window.peer)
+    QTest.qWait(200)
+    assert window._history_offset == 100 and window._render_generation == generation
+    window.message_search.setText("item 005")
+    assert window._history_offset == 0
+    assert len(window.store.message_page(window.peer, query="item 005")) == 1
 
 
 def test_failed_live_device_change_reports_audio_fault(

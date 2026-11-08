@@ -16,7 +16,9 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -211,11 +213,21 @@ class SettingsDialog(QDialog):
         self.own_key = own_key
         self.fields: dict[str, QLineEdit | QSpinBox] = {}
         self.setWindowTitle("Настройки соединения")
-        self.resize(580, 690)
+        self.resize(620, 730)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(12)
         layout.addWidget(label("Соединение", "Title"))
+        tabs = QTabWidget()
+        network = QWidget()
+        network_layout = QVBoxLayout(network)
+        network_layout.setContentsMargins(0, 12, 0, 0)
+        network_scroll = QScrollArea()
+        network_scroll.setWidgetResizable(True)
+        network_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        network_scroll.setWidget(network)
+        tabs.addTab(network_scroll, "Подключение")
+        layout.addWidget(tabs, 1)
         group = QGroupBox("Прямое соединение")
         form = QFormLayout(group)
         form.setSpacing(10)
@@ -228,7 +240,7 @@ class SettingsDialog(QDialog):
         self.fields["advertised_host"].setToolTip(
             "Локальный IP для одной сети; внешний IP/имя и проброс порта — для интернета."
         )
-        layout.addWidget(group)
+        network_layout.addWidget(group)
         tor = QGroupBox("Резервный транспорт Tor")
         tor_form = QFormLayout(tor)
         self.tor_enabled = QCheckBox("Использовать Tor при недоступности прямого P2P")
@@ -244,8 +256,8 @@ class SettingsDialog(QDialog):
             ("onion_port", "Порт onion-сервиса"),
         ]:
             self._field(tor_form, settings, key, title)
-        layout.addWidget(tor)
-        layout.addWidget(
+        network_layout.addWidget(tor)
+        network_layout.addWidget(
             label(
                 "Tor запускается отдельно. Настройте onion-сервис "
                 "на локальный TCP-порт приложения. "
@@ -253,6 +265,42 @@ class SettingsDialog(QDialog):
                 "ограничивает исходящие подключения; для входящих слушайте 127.0.0.1.",
                 "Muted",
                 True,
+            )
+        )
+        incoming = QWidget()
+        incoming_layout = QVBoxLayout(incoming)
+        incoming_layout.setContentsMargins(0, 12, 0, 0)
+        limits = QGroupBox("Входящая история и файлы")
+        limits_form = QFormLayout(limits)
+        for key, title in (
+            ("inbox_peer_mib", "Объём от одного собеседника"),
+            ("inbox_total_mib", "Общий объём"),
+            ("inbox_peer_messages", "Сообщений от одного собеседника"),
+            ("inbox_total_messages", "Сообщений всего"),
+        ):
+            self._field(limits_form, settings, key, title)
+        incoming_layout.addWidget(limits)
+        incoming_layout.addWidget(
+            label(
+                "После достижения лимита новые сообщения не принимаются и не подтверждаются. "
+                "Сохранённая история остаётся доступной. Чтобы продолжить приём, увеличьте лимит.",
+                "Muted",
+                True,
+            )
+        )
+        incoming_layout.addWidget(
+            label(
+                "От одного собеседника: до 60 сообщений, 8 файлов и 32 МиБ трафика в минуту. "
+                "Для диска сохраняется запас 64 МиБ.",
+                "Muted",
+                True,
+            )
+        )
+        incoming_layout.addStretch()
+        tabs.addTab(incoming, "Входящие данные")
+        layout.addWidget(
+            label(
+                "Сохранение настроек переподключит собеседников и завершит звонок.", "Muted", True
             )
         )
         self.error = label("", "Error", True)
@@ -276,7 +324,11 @@ class SettingsDialog(QDialog):
         field: QLineEdit | QSpinBox
         if isinstance(value, int):
             field = QSpinBox()
-            field.setRange(1, 65535)
+            field.setRange(
+                1, 16384 if key.endswith("_mib") else 100000 if key.startswith("inbox_") else 65535
+            )
+            if key.endswith("_mib"):
+                field.setSuffix(" МиБ")
             field.setValue(value)
         else:
             field = QLineEdit(str(value))

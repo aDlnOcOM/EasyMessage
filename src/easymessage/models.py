@@ -347,9 +347,26 @@ class NetworkSettings:
     socks_port: int = 9050
     tor_enabled: bool = True
     tor_only: bool = False
+    inbox_peer_mib: int = 256
+    inbox_total_mib: int = 1024
+    inbox_peer_messages: int = 2000
+    inbox_total_messages: int = 10000
 
     def validate(self) -> None:
         """Reject unusable settings before a listener is restarted."""
+        for value, maximum in (
+            (self.inbox_peer_mib, 16384),
+            (self.inbox_total_mib, 16384),
+            (self.inbox_peer_messages, 100000),
+            (self.inbox_total_messages, 100000),
+        ):
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise ValueError("Недопустимый лимит входящей истории")
+        if (
+            self.inbox_peer_mib > self.inbox_total_mib
+            or self.inbox_peer_messages > self.inbox_total_messages
+        ):
+            raise ValueError("Лимит собеседника не может превышать общий лимит")
         if not self.name.strip() or len(self.name) > 80:
             raise ValueError("Укажите имя длиной до 80 символов")
         Endpoint(self.bind_host, self.port)

@@ -84,6 +84,7 @@ class VoiceService:
         self.current: Call | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._stopped = False
+        self.can_send_audio: Callable[[str], bool] = lambda _: True
 
     def _spawn(self, coroutine: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coroutine)
@@ -253,7 +254,12 @@ class VoiceService:
                 await close_stream(writer)
 
     async def accept_media(
-        self, hello: dict[str, Any], reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        self,
+        hello: dict[str, Any],
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        authenticated: Callable[[], None] | None = None,
     ) -> None:
         """Accept exactly one media stream after local consent and token authentication."""
         call = self.current
@@ -284,6 +290,8 @@ class VoiceService:
                 await write_frame(writer, cipher.encrypt({"type": "ready"}))
                 if cipher.decrypt(await read_frame(reader, MEDIA_LIMIT)) != {"type": "ready"}:
                     raise ValueError("Нет подтверждения ключей медиаканала")
+            if authenticated:
+                authenticated()
             await self._media(call, reader, writer, cipher)
         finally:
             if self.current is call:
@@ -304,6 +312,22 @@ class VoiceService:
             call.dropped += 1
         call.packets.put_nowait((packet, int(time.monotonic() * 1000)))
 
+    async def _send_media(
+        self,
+        call: Call,
+        writer: asyncio.StreamWriter,
+        cipher: SessionCipher,
+        lock: asyncio.Lock,
+        payload: dict[str, Any],
+    ) -> None:
+        async with lock, asyncio.timeout(2):
+            if self.current is not call or call.state != "active":
+                raise ConnectionAbortedError("Звонок завершён")
+            if payload.get("type") == "audio" and not self.can_send_audio(call.id):
+                call.dropped += 1
+                return
+            await write_frame(writer, cipher.encrypt(payload))
+
     async def _media(
         self,
         call: Call,
@@ -316,8 +340,7 @@ class VoiceService:
         lock = asyncio.Lock()
 
         async def send(payload: dict[str, Any]) -> None:
-            async with lock, asyncio.timeout(2):
-                await write_frame(writer, cipher.encrypt(payload))
+            await self._send_media(call, writer, cipher, lock, payload)
 
         call.started = time.monotonic()
         if call.deadline:

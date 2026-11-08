@@ -249,8 +249,6 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
-    # Native Windows file dialogs can block QTimer delivery and stall live audio.
-    QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
     app = QApplication(sys.argv[:1])
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
         font_folder = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"

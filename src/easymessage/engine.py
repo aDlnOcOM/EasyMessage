@@ -8,8 +8,9 @@ import logging
 import secrets
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from easymessage.crypto import (
     sign_handshake,
     verify_handshake,
 )
+from easymessage.limits import InboundBudget, ReceiveLimitError
 from easymessage.models import (
     MAX_FILE_SIZE,
     MAX_TEXT_SIZE,
@@ -63,10 +65,13 @@ class Link:
     supports_profile: bool = False
     supports_voice: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    permitted: Callable[[], bool] = field(default=lambda: True, repr=False)
 
     async def send(self, payload: dict[str, Any]) -> None:
         """Serialize sequence assignment and network writes atomically."""
         async with self.lock:
+            if not self.permitted() or self.writer.is_closing():
+                raise ConnectionAbortedError("Настройки соединения изменились")
             async with asyncio.timeout(40):
                 await write_frame(self.writer, self.cipher.encrypt(payload))
 
@@ -84,7 +89,11 @@ class Messenger:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._connectors: dict[str, asyncio.Task[Any]] = {}
         self._stopping = False
-        self._incoming = 0
+        self._generation = 0
+        self._settings_lock = asyncio.Lock()
+        self._admissions: OrderedDict[asyncio.StreamWriter, asyncio.Task[Any]] = OrderedDict()
+        self._budgets: dict[str, InboundBudget] = {}
+        self._limit_notices: set[str] = set()
         self.voice = VoiceService(
             self._send_call_signal,
             self._open_media,
@@ -101,6 +110,7 @@ class Messenger:
         await link.send(payload)
 
     async def _open_media(self, peer: str) -> Stream:
+        generation = self._generation
         contact = await self._require_peer(peer)
         link = self.links.get(peer)
         if link is None:
@@ -108,15 +118,28 @@ class Messenger:
         if self.settings.tor_only or link.route == "Tor":
             if not contact.tor:
                 raise ValueError("В карточке собеседника нет onion-адреса для звонка")
-            return await open_tor(contact.tor, self.settings)
+            return await self._checked_stream(open_tor(contact.tor, self.settings), generation)
         if contact.direct:
             try:
-                return await open_direct(contact.direct)
+                return await self._checked_stream(open_direct(contact.direct), generation)
             except (OSError, TimeoutError):
+                if not self._current_generation(generation):
+                    raise
                 pass
         if contact.tor and self.settings.tor_enabled:
-            return await open_tor(contact.tor, self.settings)
+            return await self._checked_stream(open_tor(contact.tor, self.settings), generation)
         raise OSError("Не удалось открыть отдельное соединение для голоса")
+
+    def _current_generation(self, generation: int) -> bool:
+        return not self._stopping and generation == self._generation
+
+    async def _checked_stream(self, coroutine: Any, generation: int) -> Stream:
+        reader, writer = await coroutine
+        if not self._current_generation(generation):
+            writer.transport.abort()
+            await close_stream(writer)
+            raise ConnectionAbortedError("Настройки соединения изменились")
+        return reader, writer
 
     def _spawn(self, coroutine: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coroutine)
@@ -127,10 +150,18 @@ class Messenger:
     async def start(self) -> None:
         """Start the listener and reconnect workers for all known contacts."""
         self.settings.validate()
+        generation, settings = self._generation, self.settings
         try:
-            self._server = await asyncio.start_server(
-                self._accepted, self.settings.bind_host, self.settings.port
+            server = await asyncio.start_server(
+                lambda reader, writer: self._accepted(reader, writer, generation),
+                settings.bind_host,
+                settings.port,
             )
+            if not self._current_generation(generation):
+                server.close()
+                await server.wait_closed()
+                return
+            self._server = server
             self.emit("listener", {"ok": True, "port": self.settings.port})
         except OSError:
             logger.warning("Listener could not bind to the configured address")
@@ -151,15 +182,33 @@ class Messenger:
     async def apply_settings(self, settings: NetworkSettings) -> None:
         """Save settings and restart the local listener and established streams."""
         settings.validate()
-        await asyncio.to_thread(self.store.save_settings, settings)
-        if self._server:
-            self._server.close()
-            await self._server.wait_closed()
-        for link in list(self.links.values()):
-            await close_stream(link.writer)
-        self.settings = settings
-        await self.start()
-        self.emit("changed", None)
+        async with self._settings_lock:
+            await asyncio.to_thread(self.store.save_settings, settings)
+            if self._stopping:
+                return
+            # Invalidate every in-flight chat/media operation before the next await.
+            self._generation += 1
+            self.settings = replace(settings)
+            self._budgets.clear()
+            self._limit_notices.clear()
+            if self._server:
+                self._server.close()
+                await self._server.wait_closed()
+                self._server = None
+            for link in list(self.links.values()):
+                link.writer.transport.abort()
+            self._abort_admissions()
+            if self.voice.current:
+                await self.voice.peer_disconnected(self.voice.current.peer)
+            tasks = list(self._tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.links.clear()
+            self._connectors.clear()
+            if not self._stopping:
+                await self.start()
+            self.emit("changed", None)
 
     async def queue_text(self, peer: str, text: str) -> None:
         """Persist text before it is eligible for network delivery."""
@@ -200,20 +249,55 @@ class Messenger:
                 return contact
         raise ValueError("Сначала добавьте собеседника")
 
-    def _accepted(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        # Limit unauthenticated work before spawning tasks or allocating frames.
-        if self._incoming >= 16 or self._stopping:
+    @property
+    def _incoming(self) -> int:
+        return len(self._admissions)
+
+    def _release_admission(self, writer: asyncio.StreamWriter) -> None:
+        self._admissions.pop(writer, None)
+
+    def _abort_admissions(self) -> None:
+        for writer in self._admissions:
+            writer.transport.abort()
+        self._admissions.clear()
+
+    def _accepted(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, generation: int
+    ) -> None:
+        if not self._current_generation(generation):
             writer.close()
             return
-        self._incoming += 1
-        self._spawn(self._inbound(reader, writer))
+        address = writer.get_extra_info("peername")
+        source = address[0] if address else "unknown"
+        same_source = [
+            w
+            for w in self._admissions
+            if (w.get_extra_info("peername") or ("unknown",))[0] == source
+        ]
+        # Evict the oldest unfinished proof, never an authenticated chat or call.
+        # Loopback Tor users share a source, so saturation replaces a pending slot
+        # rather than permanently denying every subsequent connection from that IP.
+        victim = (
+            same_source[0]
+            if len(same_source) >= 4
+            else (next(iter(self._admissions)) if self._incoming >= 16 else None)
+        )
+        if victim is not None:
+            task = self._admissions.pop(victim)
+            victim.transport.abort()
+            task.cancel()
+        self._admissions[writer] = self._spawn(self._inbound(reader, writer, generation))
 
-    async def _inbound(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _inbound(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, generation: int
+    ) -> None:
         try:
             async with asyncio.timeout(12):
                 hello = decode_object(await read_frame(reader, HANDSHAKE_LIMIT))
             if hello.get("type") == "voice_connect":
-                await self.voice.accept_media(hello, reader, writer)
+                await self.voice.accept_media(
+                    hello, reader, writer, authenticated=lambda: self._release_admission(writer)
+                )
                 return
             async with asyncio.timeout(12):
                 peer = verify_handshake(hello)
@@ -249,24 +333,31 @@ class Messenger:
                     False,
                     supports_profile="profile-v1" in hello.get("capabilities", []),
                     supports_voice=VOICE_CAPABILITY in hello.get("capabilities", []),
+                    permitted=lambda: self._current_generation(generation),
                 )
                 await link.send({"type": "ready"})
                 if cipher.decrypt(await read_frame(reader, HANDSHAKE_LIMIT)) != {"type": "ready"}:
                     raise ValueError("Нет подтверждения ключа сессии")
+                self._release_admission(writer)
             await self._run_link(link)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.debug("Rejected or interrupted inbound peer connection", exc_info=True)
         finally:
-            self._incoming -= 1
+            self._release_admission(writer)
             await close_stream(writer)
 
     async def _dial(self, contact: Contact, *, tor: bool) -> None:
+        generation = self._generation
+        if self._stopping or (not tor and self.settings.tor_only):
+            raise ConnectionAbortedError("Прямой транспорт запрещён")
         endpoint = contact.tor if tor else contact.direct
         if endpoint is None:
             raise OSError("Нет адреса собеседника")
-        reader, writer = await (open_tor(endpoint, self.settings) if tor else open_direct(endpoint))
+        reader, writer = await self._checked_stream(
+            open_tor(endpoint, self.settings) if tor else open_direct(endpoint), generation
+        )
         try:
             async with asyncio.timeout(40 if tor else 10):
                 ephemeral = PrivateKey.generate()
@@ -301,6 +392,7 @@ class Messenger:
                     True,
                     supports_profile="profile-v1" in reply.get("capabilities", []),
                     supports_voice=VOICE_CAPABILITY in reply.get("capabilities", []),
+                    permitted=lambda: self._current_generation(generation),
                 )
                 await link.send({"type": "ready"})
                 if cipher.decrypt(await read_frame(reader, HANDSHAKE_LIMIT)) != {"type": "ready"}:
@@ -312,6 +404,10 @@ class Messenger:
     async def _reconnect(self, peer: str) -> None:
         delay = 1.0
         while not self._stopping:
+            budget = self._budgets.get(peer)
+            if budget and budget.blocked_until > time.monotonic():
+                await asyncio.sleep(min(5, budget.blocked_until - time.monotonic()))
+                continue
             if peer in self.links:
                 delay = 1
                 await asyncio.sleep(1)
@@ -339,6 +435,9 @@ class Messenger:
             delay = min(delay * 2, 20)
 
     async def _run_link(self, link: Link) -> None:
+        if not link.permitted():
+            raise ConnectionAbortedError("Соединение устарело")
+        self._budgets.setdefault(link.peer, InboundBudget()).consume("connection", 0)
         existing = self.links.get(link.peer)
         if existing:
             # Stable tie-break resolves simultaneous dials while still allowing either peer to dial.
@@ -346,6 +445,8 @@ class Messenger:
             if existing.initiator == preferred or link.initiator != preferred:
                 return
             await close_stream(existing.writer)
+        if not link.permitted():
+            raise ConnectionAbortedError("Соединение устарело")
         self.links[link.peer] = link
         self.emit(
             "peer",
@@ -355,10 +456,28 @@ class Messenger:
         try:
             while not self._stopping:
                 encrypted = await asyncio.wait_for(read_frame(link.reader), 50)
+                if not link.permitted():
+                    raise ConnectionAbortedError("Соединение устарело")
                 payload = link.cipher.decrypt(encrypted)
                 kind = payload.get("type")
+                try:
+                    budget = self._budgets.setdefault(link.peer, InboundBudget())
+                    budget.consume(
+                        str(kind),
+                        len(encrypted),
+                        attachment=(kind == "message" and payload.get("kind") in {"file", "image"}),
+                    )
+                    if kind == "message":
+                        await self._receive(link, payload)
+                        self._limit_notices.discard(link.peer)
+                except ReceiveLimitError as exc:
+                    budget.blocked_until = max(budget.blocked_until, time.monotonic() + 30)
+                    if link.peer not in self._limit_notices:
+                        self._limit_notices.add(link.peer)
+                        self.emit("error", str(exc))
+                    raise
                 if kind == "message":
-                    await self._receive(link, payload)
+                    continue
                 elif kind in SIGNALS and link.supports_voice:
                     await self.voice.receive_signal(link.peer, payload)
                 elif kind == "profile" and link.supports_profile:
@@ -484,10 +603,8 @@ class Messenger:
                 raise ValueError("Конфликт идентификаторов сообщений")
             await link.send({"type": "ack", "id": message_id})
             return
-        if data is not None:
-            message.blob_id = await asyncio.to_thread(self.store.save_blob, data)
         try:
-            received = await asyncio.to_thread(self.store.receive, message)
+            received = await asyncio.to_thread(self.store.receive, message, data)
         except Exception:
             if message.blob_id:
                 await asyncio.to_thread(self.store.discard_blob, message.blob_id)
@@ -501,6 +618,8 @@ class Messenger:
     async def stop(self) -> None:
         """Stop listener, peer tasks and streams before the profile is closed."""
         self._stopping = True
+        self._generation += 1
+        self._abort_admissions()
         await self.voice.stop()
         if self._server:
             self._server.close()

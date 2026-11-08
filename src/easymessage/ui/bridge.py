@@ -27,14 +27,18 @@ class Bridge(QObject):
         self.loop = asyncio.new_event_loop()
         self._closing = False
         self._audio_lock = threading.Lock()
-        self._audio_packets: deque[bytes] = deque(maxlen=8)
+        self._audio_packets: deque[tuple[str, bytes]] = deque(maxlen=8)
+        self._audio_call_id: str | None = None
         self.engine = Messenger(identity, store, self._receive)
+        self.engine.voice.can_send_audio = self._audio_permitted
         self._worker = threading.Thread(target=self._run, name="easymessage-network", daemon=True)
 
     def _receive(self, kind: str, data: Any) -> None:
         if kind == "voice_packet":
+            call = self.engine.voice.current
             with self._audio_lock:
-                self._audio_packets.append(data)
+                if call is not None:
+                    self._audio_packets.append((call.id, data))
             return
         if kind == "call" and data.get("state") == "ended":
             with self._audio_lock:
@@ -44,14 +48,34 @@ class Bridge(QObject):
     def take_voice_packets(self) -> list[bytes]:
         """Drain a bounded mailbox; audio never builds up in Qt's general event queue."""
         with self._audio_lock:
-            packets = list(self._audio_packets)
+            packets = [
+                packet for call_id, packet in self._audio_packets if call_id == self._audio_call_id
+            ]
             self._audio_packets.clear()
             return packets
+
+    def set_audio_call(self, call_id: str | None) -> None:
+        """Grant or revoke the UI's audio lease and discard packets from another call."""
+        with self._audio_lock:
+            self._audio_call_id = call_id
+            self._audio_packets.clear()
+
+    def _queue_voice_packet(self, call_id: str, packet: bytes) -> None:
+        call = self.engine.voice.current
+        if call is not None and call.id == call_id and self._audio_permitted(call_id):
+            self.engine.voice.queue_packet(packet)
+
+    def _audio_permitted(self, call_id: str) -> bool:
+        with self._audio_lock:
+            return self._audio_call_id == call_id and not self._closing
 
     def send_voice_packet(self, packet: bytes) -> None:
         """Hand an encoded frame to the bounded media queue without spawning per-frame futures."""
         if not self._closing and self._worker.is_alive():
-            self.loop.call_soon_threadsafe(self.engine.voice.queue_packet, packet)
+            with self._audio_lock:
+                call_id = self._audio_call_id
+            if call_id is not None:
+                self.loop.call_soon_threadsafe(self._queue_voice_packet, call_id, packet)
 
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)

@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
     QDialog,
-    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLineEdit,
@@ -31,6 +30,7 @@ from easymessage.models import (
     validate_color,
 )
 from easymessage.ui.dialogs import label
+from easymessage.ui.file_dialog import choose_file
 from easymessage.ui.profile_widgets import (
     AvatarCropDialog,
     AvatarLabel,
@@ -75,8 +75,13 @@ class ColorPicker(QWidget):
         self.changed.emit(color)
 
     def choose(self) -> None:
-        """Open the system color picker without modifying the saved profile."""
-        color = QColorDialog.getColor(QColor(self.value), self, "Выберите свой цвет")
+        """Choose a draft color while keeping Qt's audio timers responsive."""
+        color = QColorDialog.getColor(
+            QColor(self.value),
+            self,
+            "Выберите свой цвет",
+            QColorDialog.ColorDialogOption.DontUseNativeDialog,
+        )
         if color.isValid():
             self.set_color(color.name())
 
@@ -334,11 +339,12 @@ class ProfileEditor(QDialog):
 
     def choose_avatar(self) -> None:
         """Read and crop a user-selected file without persisting the source path."""
-        filename, _ = QFileDialog.getOpenFileName(
-            self, "Фото профиля", "", "Изображения (*.png *.jpg *.jpeg *.webp)"
+        choose_file(
+            self,
+            "Фото профиля",
+            self.load_avatar,
+            name_filter="Изображения (*.png *.jpg *.jpeg *.webp)",
         )
-        if filename:
-            self.load_avatar(Path(filename))
 
     def load_avatar(self, path: Path) -> None:
         """Stage an avatar only after successful decoding and crop acceptance."""

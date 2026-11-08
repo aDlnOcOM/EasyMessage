@@ -1,6 +1,7 @@
 """Three-pane, keyboard-friendly messenger window with real domain actions."""
 
 import sqlite3
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
-    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -46,6 +46,7 @@ from easymessage.ui.audio_runtime import AudioRuntime
 from easymessage.ui.bridge import Bridge
 from easymessage.ui.call_bar import CallBar
 from easymessage.ui.dialogs import ContactDialog, SettingsDialog, VerifyDialog, label
+from easymessage.ui.file_dialog import choose_file
 from easymessage.ui.profile_editor import ProfileEditor
 from easymessage.ui.profile_widgets import AvatarLabel, ProfileCard, avatar_pixmap
 from easymessage.ui.theme import contrast_text, icon, stylesheet
@@ -141,10 +142,13 @@ class MainWindow(QMainWindow):
         self._rendered_peer: str | None = None
         self._rendered_query = ""
         self._render_generation = 0
+        self._history_offset = 0
         self.peer: str | None = None
         self.contacts: dict[str, Contact] = {}
         self.states: dict[str, dict[str, Any]] = {}
         self.call_data: dict[str, Any] | None = None
+        self._ended_calls: deque[str] = deque(maxlen=128)
+        self._capture_allowed: set[str] = set()
         self.audio = AudioRuntime(store.audio_settings())
         self.audio.setParent(self)
         self._last_mute: bool | None = None
@@ -153,6 +157,10 @@ class MainWindow(QMainWindow):
         self.drafts: dict[str, str] = {}
         self.unread: dict[str, int] = {}
         self.bridge: Bridge | None = None
+        self._history_timer = QTimer(self)
+        self._history_timer.setSingleShot(True)
+        self._history_timer.setInterval(100)
+        self._history_timer.timeout.connect(self._flush_history)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle("EasyMessage")
         self.setMinimumSize(1100, 720)
@@ -341,9 +349,24 @@ class MainWindow(QMainWindow):
             icon("close"), QLineEdit.ActionPosition.TrailingPosition
         )
         close_action.triggered.connect(self._close_search)
-        self.message_search.textChanged.connect(self._render_messages)
+        self.message_search.textChanged.connect(self._search_history)
+        self.message_search.returnPressed.connect(self._search_history)
         self.message_search.hide()
         layout.addWidget(self.message_search)
+        self.pager = QWidget()
+        pages = QHBoxLayout(self.pager)
+        pages.setContentsMargins(28, 4, 28, 4)
+        self.newer_messages = QPushButton("Новее")
+        self.newer_messages.clicked.connect(lambda: self._change_page(-100))
+        pages.addWidget(self.newer_messages)
+        self.page_label = label("", "Muted")
+        pages.addWidget(self.page_label)
+        pages.addStretch()
+        self.older_messages = QPushButton("Ранее")
+        self.older_messages.clicked.connect(lambda: self._change_page(100))
+        pages.addWidget(self.older_messages)
+        self.pager.hide()
+        layout.addWidget(self.pager)
         self.toast = label("", "Toast", True)
         self.toast.hide()
         self._toast_timer = QTimer(self)
@@ -496,8 +519,8 @@ class MainWindow(QMainWindow):
             self.details_layout.addWidget(
                 label("\n".join(addresses) or "Адреса не указаны в карточке", "Muted", True)
             )
-            attachments = sum(m.kind != "text" for m in self.store.messages(contact.id))
-            self.details_layout.addWidget(label(f"Вложения в истории: {attachments}", "Muted"))
+            count = self.store.message_count(contact.id)
+            self.details_layout.addWidget(label(f"Сообщений в истории: {count}", "Muted"))
         else:
             for title, text in [
                 (
@@ -516,7 +539,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_contacts(self) -> None:
         self.contacts = {c.id: c for c in self.store.contacts()}
-        messages = self.store.messages()
+        messages = self.store.latest_messages()
         latest: dict[str, Message] = {}
         for stored_message in messages:
             latest[stored_message.peer_id] = stored_message
@@ -596,6 +619,7 @@ class MainWindow(QMainWindow):
         if self.peer:
             self.drafts[self.peer] = self.composer.toPlainText()
         self.peer = current.data(Qt.ItemDataRole.UserRole)
+        self._history_offset = 0
         self.unread[self.peer] = 0
         contact = self.contacts[self.peer]
         self.chat_name.setText(contact.name)
@@ -636,6 +660,14 @@ class MainWindow(QMainWindow):
             else "Для звонка оба собеседника должны быть в сети и поддерживать голос"
         )
 
+    def _search_history(self) -> None:
+        self._history_offset = 0
+        self._render_messages()
+
+    def _change_page(self, delta: int) -> None:
+        self._history_offset = max(0, self._history_offset + delta)
+        self._render_messages()
+
     def _render_messages(self) -> None:
         if not self.peer:
             return
@@ -651,9 +683,18 @@ class MainWindow(QMainWindow):
         self._render_generation += 1
         generation = self._render_generation
         clear_layout(self.message_layout)
-        messages = self.store.messages(self.peer)
-        if query:
-            messages = [m for m in messages if query in (m.text + " " + m.filename).casefold()]
+        messages = self.store.message_page(self.peer, self._history_offset, query)
+        has_older = (
+            len(messages) == 100
+            if query
+            else (self.store.message_count(self.peer) > self._history_offset + len(messages))
+        )
+        self.pager.setVisible(bool(has_older or self._history_offset))
+        self.older_messages.setEnabled(has_older)
+        self.newer_messages.setEnabled(self._history_offset > 0)
+        self.page_label.setText(
+            f"{self._history_offset + 1}–{self._history_offset + len(messages)}"
+        )
         if not messages:
             self.message_layout.addStretch()
             empty = label(
@@ -749,7 +790,10 @@ class MainWindow(QMainWindow):
     def _event(self, kind: str, data: Any) -> None:
         if self._closing:
             return
-        if kind == "text_saved":
+        if kind == "settings_saved":
+            if data["success"]:
+                self.notify("Настройки применены")
+        elif kind == "text_saved":
             self._pending_texts.discard(data["peer"])
             if data["success"]:
                 if self.peer == data["peer"] and self.composer.toPlainText() == data["text"]:
@@ -758,11 +802,26 @@ class MainWindow(QMainWindow):
                     self.drafts.pop(data["peer"], None)
             self._composer_changed()
         elif kind == "call":
+            call_id, state = data["id"], data["state"]
+            if state == "ended":
+                self._remember_ended_call(call_id)
+                if not self.call_data or self.call_data["id"] != call_id:
+                    return
+            elif (
+                call_id in self._ended_calls
+                or state in {"active", "connecting"}
+                and (not self.call_data or self.call_data["id"] != call_id)
+                or self.call_data
+                and self.call_data["id"] != call_id
+            ):
+                return
             name = (
                 self.contacts[data["peer"]].name if data["peer"] in self.contacts else "Собеседник"
             )
             self.call_bar.show_call(data, name)
             if data["state"] == "ended":
+                if self.bridge:
+                    self.bridge.set_audio_call(None)
                 self.audio.stop()
                 self.call_data = None
                 self._last_mute = None
@@ -776,12 +835,19 @@ class MainWindow(QMainWindow):
                 self.notify(reasons.get(data.get("reason", ""), "Звонок завершён"))
             else:
                 self.call_data = data
+                if state == "outgoing":
+                    self._capture_allowed.add(call_id)
                 if data["state"] == "incoming":
                     if self.audio.mode in {"test", "speaker"}:
                         self.audio.stop()
                     QApplication.alert(self, 3000)
                 elif data["state"] == "active" and self.audio.mode != "call":
+                    if call_id not in self._capture_allowed:
+                        self._stop_local_call("declined")
+                        return
                     try:
+                        if self.bridge:
+                            self.bridge.set_audio_call(call_id)
                         self.audio.start("call")
                     except (ValueError, OSError) as exc:
                         self._audio_fault(str(exc))
@@ -805,17 +871,21 @@ class MainWindow(QMainWindow):
         elif kind == "peer":
             self.states[data["id"]] = data
             self._update_status()
-            self._refresh_contacts()
-            if data["id"] == self.peer:
-                self._render_details()
+            if not self._history_timer.isActive():
+                self._history_timer.start()
         elif kind in {"changed", "received"}:
             if kind == "received" and data != self.peer:
                 self.unread[data] = self.unread.get(data, 0) + 1
                 QApplication.alert(self, 1500)
+            if not self._history_timer.isActive():
+                self._history_timer.start()
+
+    def _flush_history(self) -> None:
+        if not self._closing:
             self._refresh_contacts()
-            if data is None or data == self.peer:
+            if not self.message_search.text().strip() and self._history_offset == 0:
                 self._render_messages()
-                self._render_details()
+            self._render_details()
 
     def notify(self, text: str, *, error: bool = False) -> None:
         """Show a nonmodal status message without interrupting typing."""
@@ -864,12 +934,14 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self.store.settings(), self.identity.public_key, self)
         if dialog.exec():
             if self.bridge:
-                self.bridge.submit(self.bridge.engine.apply_settings(dialog.settings))
+                self.bridge.submit(
+                    self.bridge.engine.apply_settings(dialog.settings),
+                    completion=("settings_saved", {}),
+                )
+                self.notify("Применение настроек…")
             else:
                 self.store.save_settings(dialog.settings)
-            self.notify(
-                "Настройки сохранены. После смены адреса передайте собеседнику новую карточку."
-            )
+                self.notify("Настройки сохранены")
 
     def edit_profile(self) -> None:
         """Open a staged editor from the avatar button without interrupting networking."""
@@ -944,25 +1016,35 @@ class MainWindow(QMainWindow):
             return
         try:
             self.audio.check_devices()
+            self._capture_allowed.add(self.call_data["id"])
             self.bridge.submit(self.bridge.engine.voice.accept(self.call_data["id"]))
         except (ValueError, OSError) as exc:
             self.notify(str(exc), error=True)
-            self.bridge.submit(
-                self.bridge.engine.voice.hangup("audio_unavailable", call_id=self.call_data["id"])
-            )
+            self._stop_local_call("audio_unavailable")
+
+    def _remember_ended_call(self, call_id: str) -> None:
+        if call_id not in self._ended_calls:
+            self._ended_calls.append(call_id)
+        self._capture_allowed.discard(call_id)
+
+    def _stop_local_call(self, reason: str) -> None:
+        call, self.call_data = self.call_data, None
+        if call:
+            self._remember_ended_call(call["id"])
+        if self.bridge:
+            self.bridge.set_audio_call(None)
+        self.audio.stop()
+        self._last_mute = None
+        if call:
+            self.call_bar.show_call({**call, "state": "ended"}, "")
+            if self.bridge:
+                self.bridge.submit(self.bridge.engine.voice.hangup(reason, call_id=call["id"]))
+        self._update_status()
 
     def hangup_call(self) -> None:
         """Release capture immediately, without waiting for a network acknowledgement."""
-        self.audio.stop()
-        if self.bridge and self.call_data:
-            reason = (
-                "declined"
-                if self.call_data and self.call_data.get("state") == "incoming"
-                else "ended"
-            )
-            self.bridge.submit(
-                self.bridge.engine.voice.hangup(reason, call_id=self.call_data["id"])
-            )
+        reason = "declined" if self.call_data and self.call_data["state"] == "incoming" else "ended"
+        self._stop_local_call(reason)
 
     def toggle_microphone(self) -> None:
         """Hard-mute the microphone only during a live call."""
@@ -983,12 +1065,8 @@ class MainWindow(QMainWindow):
                 )
 
     def _audio_fault(self, message: str) -> None:
-        self.audio.stop()
+        self._stop_local_call("audio_unavailable")
         self.notify(message, error=True)
-        if self.bridge and self.call_data:
-            self.bridge.submit(
-                self.bridge.engine.voice.hangup("audio_unavailable", call_id=self.call_data["id"])
-            )
 
     def audio_settings(self) -> None:
         """Open local audio controls without starting capture merely by opening the dialog."""
@@ -1038,24 +1116,37 @@ class MainWindow(QMainWindow):
         """Choose an attachment; it is never executed or opened automatically."""
         if not self.peer:
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Отправить изображение или файл")
-        if path:
+        peer = self.peer
+
+        def selected(path: Path) -> None:
+            if self._closing:
+                return
             if self.bridge:
-                self.bridge.submit(self.bridge.engine.queue_file(self.peer, Path(path)))
+                self.bridge.submit(self.bridge.engine.queue_file(peer, path))
             else:
                 self.notify("В демонстрации передача файлов отключена.")
 
+        choose_file(self, "Отправить изображение или файл", selected)
+
     def save_attachment(self, message: Message) -> None:
         """Decrypt an attachment only to the destination explicitly chosen by the user."""
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить расшифрованный файл", message.filename
-        )
-        if path:
+
+        def selected(path: Path) -> None:
+            if self._closing:
+                return
             try:
-                Path(path).write_bytes(self.store.read_blob(message.blob_id, message.content_hash))
+                path.write_bytes(self.store.read_blob(message.blob_id, message.content_hash))
                 self.notify("Файл сохранён в выбранную папку.")
             except (OSError, ValueError, CryptoError) as exc:
                 self.notify(f"Не удалось сохранить файл: {exc}", error=True)
+
+        choose_file(
+            self,
+            "Сохранить расшифрованный файл",
+            selected,
+            save=True,
+            suggested_name=message.filename,
+        )
 
     def _focus_search(self) -> None:
         if self.peer:
@@ -1078,6 +1169,7 @@ class MainWindow(QMainWindow):
         """Flush networking and history before closing the unlocked profile."""
         self._closing = True
         self._toast_timer.stop()
+        self._history_timer.stop()
         self.audio.shutdown()
         if self.bridge and not self.bridge.stop():
             event.ignore()

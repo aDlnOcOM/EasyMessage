@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 from nacl.exceptions import CryptoError
 
+from easymessage.crypto import SessionCipher
 from easymessage.voice import Call, VoiceService, media_cipher, proof
 
 
@@ -27,6 +28,36 @@ def test_media_keys_are_directional_and_bound_to_both_challenges() -> None:
     with pytest.raises(CryptoError):
         another.decrypt(packet)
     assert proof(key, b"hello", hello) != proof(key, b"reply", hello)
+
+
+async def test_audio_lease_is_rechecked_after_waiting_for_the_writer() -> None:
+    async def send(peer: str, data: dict[str, Any]) -> None:
+        return None
+
+    async def connect(peer: str) -> Any:
+        raise AssertionError("No connection needed")
+
+    service = VoiceService(send, connect, lambda *_: None)
+    call = service.current = Call("peer", str(uuid.uuid4()), os.urandom(32), False, "active")
+    writer = Mock(spec=asyncio.StreamWriter)
+    lock = asyncio.Lock()
+    await lock.acquire()
+    pending = asyncio.create_task(
+        service._send_media(
+            call,
+            writer,
+            SessionCipher(os.urandom(32), os.urandom(32)),
+            lock,
+            {"type": "audio", "data": "buffered before hangup"},
+        )
+    )
+    await asyncio.sleep(0)
+    service.can_send_audio = lambda _: False
+    lock.release()
+    await pending
+    writer.write.assert_not_called()
+    assert call.dropped == 1
+    await service.stop()
 
 
 async def test_media_before_consent_or_with_wrong_token_is_rejected() -> None:
