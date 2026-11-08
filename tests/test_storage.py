@@ -75,3 +75,23 @@ def test_card_roundtrip_drops_verification_and_private_state() -> None:
         Contact.parse_card("https://example.com")
     with pytest.raises(ValueError):
         Contact.parse_card("easymessage:!invalid!")
+
+
+def test_modified_peer_index_cannot_redirect_outbox(tmp_path: Path) -> None:
+    key = os.urandom(32)
+    store = Store(tmp_path, key)
+    message = Message("intended-peer", text="must not be sent to another contact")
+    store.save_message(message)
+    store.close()
+    with sqlite3.connect(tmp_path / "history.sqlite3") as db:
+        db.execute("UPDATE records SET peer='attacker-peer' WHERE kind='message'")
+    store = Store(tmp_path, key)
+    try:
+        with pytest.raises(ValueError, match="Индекс"):
+            store.pending("attacker-peer")
+        with pytest.raises(ValueError, match="Индекс"):
+            store.acknowledge("attacker-peer", message.id)
+        with pytest.raises(ValueError, match="Индекс"):
+            store.message(message.id)
+    finally:
+        store.close()

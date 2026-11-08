@@ -55,12 +55,20 @@ class Store:
     def _list(self, kind: str, peer: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
             if peer is None:
-                rows = self._db.execute("SELECT id, payload FROM records WHERE kind=?", (kind,))
+                rows = self._db.execute(
+                    "SELECT id, peer, payload FROM records WHERE kind=?", (kind,)
+                )
             else:
                 rows = self._db.execute(
-                    "SELECT id, payload FROM records WHERE kind=? AND peer=?", (kind, peer)
+                    "SELECT id, peer, payload FROM records WHERE kind=? AND peer=?", (kind, peer)
                 )
-            return [self._open(kind, key, data) for key, data in rows.fetchall()]
+            result = []
+            for key, indexed_peer, data in rows.fetchall():
+                value = self._open(kind, key, data)
+                if kind == "message" and value["peer_id"] != indexed_peer:
+                    raise ValueError("Индекс собеседника в истории подменён")
+                result.append(value)
+            return result
 
     def save_contact(self, contact: Contact) -> None:
         """Persist contact identity, routes and manual fingerprint verification."""
@@ -94,9 +102,14 @@ class Store:
         """Look up one authenticated record by its opaque message ID."""
         with self._lock:
             row = self._db.execute(
-                "SELECT payload FROM records WHERE kind='message' AND id=?", (message_id,)
+                "SELECT peer, payload FROM records WHERE kind='message' AND id=?", (message_id,)
             ).fetchone()
-            return Message(**self._open("message", message_id, row[0])) if row else None
+            if not row:
+                return None
+            message = Message(**self._open("message", message_id, row[1]))
+            if message.peer_id != row[0]:
+                raise ValueError("Индекс собеседника в истории подменён")
+            return message
 
     def pending(self, peer: str) -> list[Message]:
         """Return durable messages that have no authenticated delivery acknowledgement."""
@@ -112,6 +125,8 @@ class Store:
             if not row:
                 return False
             message = Message(**self._open("message", message_id, row[0]))
+            if message.peer_id != peer:
+                raise ValueError("Индекс собеседника в истории подменён")
             if not message.outgoing:
                 return False
             message.status = "delivered"
