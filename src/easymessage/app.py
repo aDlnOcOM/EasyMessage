@@ -33,6 +33,7 @@ from easymessage.models import (
 )
 from easymessage.storage import Store
 from easymessage.ui.audio_dialog import AudioDialog
+from easymessage.ui.cards import MyCardDialog
 from easymessage.ui.dialogs import ProfileDialog
 from easymessage.ui.profile_editor import ProfileEditor
 from easymessage.ui.profile_widgets import normalize_avatar
@@ -56,6 +57,7 @@ def own_contact(public_key: str, settings: NetworkSettings) -> Contact:
 
 def seed_demo(store: Store) -> None:
     """Populate a disposable, network-disabled preview with clearly fictional content."""
+    store.save_settings(NetworkSettings(name="Алексей", advertised_host="192.168.1.10"))
     demo_avatar = normalize_avatar(QImage.fromData(_demo_landscape()))
     store.save_profile(
         LocalProfile(
@@ -217,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--preview-call", action="store_true", help="Макет голосового звонка без микрофона"
     )
+    parser.add_argument("--preview-card", action="store_true", help="Моя карточка в демо")
     parser.add_argument(
         "--audio-self-test", action="store_true", help="Проверка Opus и DSP без аудиоустройств"
     )
@@ -242,9 +245,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--screenshot требует --demo, чтобы не захватить личную переписку")
     if args.preview_profile and not args.demo:
         parser.error("--preview-profile требует --demo")
-    if (args.preview_audio or args.preview_call) and not args.demo:
+    if (args.preview_audio or args.preview_call or args.preview_card) and not args.demo:
         parser.error("Аудиопревью требует --demo")
-    if args.preview_audio and args.preview_profile:
+    if (
+        sum(bool(value) for value in (args.preview_audio, args.preview_profile, args.preview_card))
+        > 1
+    ):
         parser.error("Выберите одно окно для предпросмотра")
     logging.basicConfig(
         level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -283,6 +289,8 @@ def main(argv: list[str] | None = None) -> int:
         identity = dialog.identity
     try:
         store = Store(folder, identity.storage_key)
+        if not temporary:
+            store.configure_automatic_tor()
         attachments_ready = store.upgrade_attachments()
         if not temporary and dialog.is_new:
             store.save_profile(LocalProfile(public=PublicProfile(name=dialog.display_name)))
@@ -294,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         window.show()
         if args.demo and not args.empty:
             window.contact_list.setCurrentRow(0)
-        preview: ProfileEditor | AudioDialog | None = None
+        preview: ProfileEditor | AudioDialog | MyCardDialog | None = None
         if args.preview_profile:
             preview = ProfileEditor(store.profile(), identity.public_key, window)
             if args.preview_profile == "appearance":
@@ -306,6 +314,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         if args.preview_audio:
             preview = AudioDialog(window.audio, window)
+            preview.show()
+        if args.preview_card:
+            preview = MyCardDialog(identity.public_key, store.settings(), demo=True, parent=window)
             preview.show()
         if args.preview_call:
             window.call_bar.show_call(

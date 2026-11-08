@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+import re
 import runpy
 import shutil
 import subprocess
@@ -24,6 +25,23 @@ def archive(folder: Path, destination: Path) -> None:
                 output.write(file, file.relative_to(folder.parent))
 
 
+def copy_root_document(source: Path, destination: Path) -> None:
+    """Preserve repository-relative links when placing documentation at the archive root."""
+
+    def relocate(match: re.Match[str]) -> str:
+        target = match[1]
+        if ":" in target or target.startswith("#"):
+            return match[0]
+        path, anchor, fragment = target.partition("#")
+        relative = (source.parent / path).resolve().relative_to(ROOT).as_posix()
+        return f"]({relative}{anchor}{fragment})"
+
+    destination.write_text(
+        re.sub(r"\]\(([^)]+)\)", relocate, source.read_text(encoding="utf-8")),
+        encoding="utf-8",
+    )
+
+
 def main() -> None:
     """Collect documentation, dependency licenses, source archive and SHA-256 hashes."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -32,18 +50,23 @@ def main() -> None:
         raise FileNotFoundError("Сначала выполните сборку PyInstaller")
     for source, name in [
         ("README.md", "README.md"),
+        ("CHANGELOG.md", "CHANGELOG.md"),
         ("docs/QUICKSTART.md", "QUICKSTART.md"),
         ("SECURITY.md", "SECURITY.md"),
         ("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
         ("docs/VALIDATION.md", "VALIDATION.md"),
         (f"docs/releases/v{VERSION}.md", "RELEASE_NOTES.md"),
     ]:
-        shutil.copy2(ROOT / source, folder / name)
+        copy_root_document(ROOT / source, folder / name)
     shutil.copytree(ROOT / "docs", folder / "docs", dirs_exist_ok=True)
     # Preserve the original package-provided license texts; do not substitute a summary.
     license_folder = folder / "third-party-licenses"
     license_folder.mkdir(exist_ok=True)
     shutil.copytree(ROOT / "packaging/licenses", license_folder / "upstream", dirs_exist_ok=True)
+    tor_licenses = ROOT / ".cache/tor-runtime/docs"
+    if tor_licenses.is_dir():
+        shutil.copytree(tor_licenses, license_folder / "tor", dirs_exist_ok=True)
+    shutil.copy2(ROOT / "packaging/tor-manifest.json", folder / "TOR-RUNTIME.json")
     site_packages = Path(sys.prefix) / "Lib" / "site-packages"
     for pattern in (
         "pyside6*",

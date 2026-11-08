@@ -45,6 +45,7 @@ from easymessage.ui.audio_dialog import AudioDialog
 from easymessage.ui.audio_runtime import AudioRuntime
 from easymessage.ui.bridge import Bridge
 from easymessage.ui.call_bar import CallBar
+from easymessage.ui.cards import ConfirmContactKeyDialog, MyCardDialog
 from easymessage.ui.dialogs import ContactDialog, SettingsDialog, VerifyDialog, label
 from easymessage.ui.file_dialog import choose_file
 from easymessage.ui.profile_editor import ProfileEditor
@@ -157,6 +158,9 @@ class MainWindow(QMainWindow):
         self.drafts: dict[str, str] = {}
         self.unread: dict[str, int] = {}
         self.bridge: Bridge | None = None
+        self._card_dialog: MyCardDialog | None = None
+        self._identity_operation = False
+        self._listener_ready = False
         self._history_timer = QTimer(self)
         self._history_timer.setSingleShot(True)
         self._history_timer.setInterval(100)
@@ -193,6 +197,7 @@ class MainWindow(QMainWindow):
             ("Ctrl+F", self._focus_search),
             ("Ctrl+,", self.settings),
             ("Ctrl+P", self.edit_profile),
+            ("Ctrl+I", self.my_card),
             ("Ctrl+Shift+A", self.audio_settings),
             ("Ctrl+Shift+M", self.toggle_microphone),
             ("Ctrl+L", self.close),
@@ -226,6 +231,9 @@ class MainWindow(QMainWindow):
             Qt.AlignmentFlag.AlignHCenter,
         )
         layout.addStretch()
+        layout.addWidget(
+            button("copy", "Моя карточка · Ctrl+I", self.my_card), 0, Qt.AlignmentFlag.AlignHCenter
+        )
         layout.addWidget(
             button("headphones", "Голос и звук · Ctrl+Shift+A", self.audio_settings),
             0,
@@ -319,6 +327,8 @@ class MainWindow(QMainWindow):
         self.chat_name = label("Сообщения")
         self.chat_name.setStyleSheet("font-size: 16px; font-weight: 600;")
         self.chat_status = label("Выберите собеседника", "Muted")
+        self.chat_status.setWordWrap(True)
+        self.chat_status.setMaximumHeight(34)
         self.chat_status.setStyleSheet("font-size: 11px; color: #8da58f;")
         titles.addWidget(self.chat_name)
         titles.addWidget(self.chat_status)
@@ -506,6 +516,9 @@ class MainWindow(QMainWindow):
             verify.setIcon(icon("shield", "#bad99f"))
             verify.clicked.connect(self.verify_peer)
             self.details_layout.addWidget(verify)
+            update = QPushButton("Обновить карточку")
+            update.clicked.connect(self.update_contact_card)
+            self.details_layout.addWidget(update)
             self.details_layout.addSpacing(5)
             self.details_layout.addWidget(label("СОЕДИНЕНИЕ", "Eyebrow"))
             state = self.states.get(contact.id, {})
@@ -644,7 +657,7 @@ class MainWindow(QMainWindow):
         elif state.get("state") == "connecting":
             text = "Подключаемся к собеседнику…"
         else:
-            text = "Не в сети · сообщения останутся в очереди"
+            text = state.get("reason") or "Не в сети · сообщения останутся в очереди"
         self.chat_status.setText(text)
         self.call_button.setEnabled(
             bool(
@@ -784,14 +797,63 @@ class MainWindow(QMainWindow):
             )
         meta = label(footer, "Muted")
         meta.setStyleSheet("font-size: 10px; color: #a1b59e;")
+        if message.original_peer_id and message.original_peer_id != message.peer_id:
+            meta.setToolTip(
+                "История прежнего ключа собеседника:\n" + fingerprint(message.original_peer_id)
+            )
         layout.addWidget(meta, 0, Qt.AlignmentFlag.AlignRight)
         return frame
 
     def _event(self, kind: str, data: Any) -> None:
         if self._closing:
             return
-        if kind == "settings_saved":
+        if kind == "identity_changing":
+            self._stop_local_call("ended")
+        elif kind == "identity":
+            self.identity = data
+            self.apply_appearance()
+            self._refresh_card()
+            self._render_details()
+        elif kind in {"identity_finished", "contact_finished"}:
+            self._identity_operation = False
+            self.setEnabled(True)
+            if self._card_dialog:
+                self._card_dialog.set_busy(False)
+                if data["success"]:
+                    self._refresh_card()
             if data["success"]:
+                self.notify(
+                    "Новая карточка готова. Передайте её собеседникам."
+                    if kind == "identity_finished"
+                    else "Ключ контакта обновлён"
+                )
+        elif kind == "contact_replaced":
+            old, new = data["old"], data["new"]
+            if old in self.drafts:
+                self.drafts[new] = self.drafts.pop(old)
+            if old in self.unread:
+                self.unread[new] = self.unread.pop(old)
+            self.states.pop(old, None)
+            if self.peer == old:
+                self.peer = new
+            self._refresh_contacts()
+            self._refresh_peer_header()
+            self._render_messages()
+            self._render_details()
+        elif kind == "card":
+            self._refresh_card()
+        elif kind == "tor":
+            state = data.get("state")
+            self.status_label.setText(
+                "Tor готов" + (" · входящий порт недоступен" if not self._listener_ready else "")
+                if state == "ready"
+                else data.get("reason", "")
+                if state == "error"
+                else f"Tor · подключение {data.get('progress', 0)}%"
+            )
+        elif kind == "settings_saved":
+            if data["success"]:
+                self._refresh_card()
                 self.notify("Настройки применены")
         elif kind == "text_saved":
             self._pending_texts.discard(data["peer"])
@@ -857,12 +919,15 @@ class MainWindow(QMainWindow):
             self.call_bar.show_stats(data)
         elif kind == "error":
             self.notify(str(data), error=True)
+            if self._identity_operation and self._card_dialog:
+                self._card_dialog.status.setText(str(data))
         elif kind == "profile":
             self._refresh_contacts()
             if data == self.peer:
                 self._refresh_peer_header()
                 self._render_details()
         elif kind == "listener":
+            self._listener_ready = bool(data["ok"])
             self.status_label.setText(
                 f"●  Локальный узел · порт {data['port']}"
                 if data["ok"]
@@ -898,16 +963,23 @@ class MainWindow(QMainWindow):
 
     def add_contact(self) -> None:
         """Import or refresh a contact, preserving verification only for the same key."""
-        dialog = ContactDialog(self.identity.public_key, self)
+        dialog = ContactDialog(
+            self.identity.public_key, self, retired_keys=self.identity.retired_keys
+        )
         if dialog.exec() and dialog.contact:
             contact = dialog.contact
             existing = self.contacts.get(contact.id)
             if existing:
                 contact.verified = existing.verified
                 contact.profile = existing.profile
+                contact.retired_keys = existing.retired_keys
                 if contact.profile:
                     contact.name = contact.profile.name
-            self.store.save_contact(contact)
+            try:
+                self.store.save_contact(contact)
+            except ValueError as exc:
+                self.notify(str(exc), error=True)
+                return
             self._refresh_contacts()
             for index in range(self.contact_list.count()):
                 item = self.contact_list.item(index)
@@ -915,8 +987,78 @@ class MainWindow(QMainWindow):
                     self.contact_list.setCurrentItem(item)
                     break
             if self.bridge:
-                self.bridge.submit(self.bridge.engine.refresh_contacts())
+                self.bridge.submit(self.bridge.engine.refresh_contacts(restart=True))
             self.notify("Собеседник добавлен. Передайте ему вашу карточку и сравните ключи.")
+
+    def _refresh_card(self) -> None:
+        if self._card_dialog:
+            self._card_dialog.set_card(self.identity.public_key, self.store.settings())
+
+    def my_card(self) -> None:
+        """Show the current public invitation, including the automatically generated onion route."""
+        if self._card_dialog:
+            self._card_dialog.raise_()
+            return
+        dialog = self._card_dialog = MyCardDialog(
+            self.identity.public_key, self.store.settings(), demo=self.demo, parent=self
+        )
+        dialog.rotate_requested.connect(self._rotate_identity)
+        dialog.settings_requested.connect(self.settings)
+        dialog.exec()
+        self._card_dialog = None
+        dialog.deleteLater()
+
+    def _rotate_identity(self, password: str) -> None:
+        if self.bridge is None or self._identity_operation:
+            return
+        self._identity_operation = True
+        self._stop_local_call("ended")
+        self.setEnabled(False)
+        self.bridge.submit(
+            self.bridge.engine.rotate_identity(password), completion=("identity_finished", {})
+        )
+
+    def update_contact_card(self) -> None:
+        """Update a selected contact, requiring independent confirmation for a different key."""
+        if not self.peer or self._identity_operation:
+            return
+        old = self.contacts[self.peer]
+        dialog = ContactDialog(
+            self.identity.public_key, self, retired_keys=self.identity.retired_keys
+        )
+        dialog.setWindowTitle("Обновить карточку собеседника")
+        if not dialog.exec() or dialog.contact is None:
+            return
+        contact = dialog.contact
+        if contact.id == old.id:
+            contact.verified, contact.profile, contact.retired_keys = (
+                old.verified,
+                old.profile,
+                old.retired_keys,
+            )
+            self.store.save_contact(contact)
+            if self.bridge:
+                self.bridge.submit(self.bridge.engine.refresh_contacts(restart=True))
+            self._refresh_contacts()
+            self._render_details()
+            self.notify("Адреса собеседника обновлены")
+            return
+        if not ConfirmContactKeyDialog(old, contact, self).exec():
+            return
+        if self.bridge:
+            self._identity_operation = True
+            self._stop_local_call("ended")
+            self.setEnabled(False)
+            self.bridge.submit(
+                self.bridge.engine.replace_contact(old.id, contact),
+                completion=("contact_finished", {}),
+            )
+        else:
+            try:
+                self.store.replace_contact_key(old.id, contact, verified_new_key=True)
+                self._event("contact_replaced", {"old": old.id, "new": contact.id})
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                self.notify(str(exc), error=True)
 
     def verify_peer(self) -> None:
         """Require an explicit out-of-band comparison before marking a key verified."""

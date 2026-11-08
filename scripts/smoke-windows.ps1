@@ -14,7 +14,15 @@ try {
     $codec.Refresh()
     if ($codec.ExitCode -ne 0) { throw 'Frozen Opus/DSP test failed' }
     Write-Host 'Frozen Opus/DSP test: passed'
-    foreach ($state in @('conversation', 'welcome', 'profile', 'appearance', 'audio', 'call')) {
+    $torExecutable = Join-Path $projectRoot 'dist\EasyMessage\_internal\tor-runtime\tor\tor.exe'
+    $tor = Start-Process -FilePath $torExecutable -ArgumentList '--version' -WindowStyle Hidden `
+        -PassThru -RedirectStandardOutput (Join-Path $projectRoot 'dist\frozen-tor-version.log')
+    $null = $tor.Handle
+    if (-not $tor.WaitForExit(10000)) { $tor.Kill(); throw 'Bundled Tor version check timed out' }
+    $tor.Refresh()
+    if ($tor.ExitCode -ne 0) { throw 'Bundled Tor failed to launch' }
+    Write-Host 'Bundled Tor launch: passed'
+    foreach ($state in @('conversation', 'welcome', 'profile', 'appearance', 'audio', 'call', 'card')) {
         $screenshot = Join-Path $projectRoot "dist\frozen-$state.png"
         $errorLog = Join-Path $projectRoot "dist\frozen-$state-stderr.log"
         $arguments = @('--demo', '--screenshot', "`"$screenshot`"")
@@ -22,6 +30,7 @@ try {
         if ($state -eq 'profile' -or $state -eq 'appearance') { $arguments += @('--preview-profile', $state) }
         if ($state -eq 'audio') { $arguments += '--preview-audio' }
         if ($state -eq 'call') { $arguments += '--preview-call' }
+        if ($state -eq 'card') { $arguments += '--preview-card' }
         $started = Get-Date
         $process = Start-Process -FilePath $executable -ArgumentList $arguments `
             -WindowStyle Hidden -PassThru -RedirectStandardError $errorLog

@@ -1,4 +1,4 @@
-# Qt license texts
+# Upstream license texts
 
 Original, unmodified texts downloaded from the official Qt repository:
 
@@ -25,3 +25,5 @@ Qt's standard FFmpeg backend libraries are covered by the included upstream FFmp
 Qt third-party attribution notices: https://doc.qt.io/qt-6/licenses-used-in-qt.html
 
 The packaging script also preserves the license notices supplied by each installed wheel. The commercial-license notice present in the upstream wheel is copied unchanged; it does not replace the open-source licensing options declared in that wheel's metadata.
+
+Tor Expert Bundle 16.0 license notices are copied unchanged from its verified `docs` directory to `third-party-licenses/tor`. The included `tor.exe --version` reports GPLv3 for this build; the full GPLv3 text is also preserved here as `GPL-3.0-only.txt`. Runtime provenance, signature and hashes: `docs/TOR_RUNTIME.md` and `packaging/tor-manifest.json`.

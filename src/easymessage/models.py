@@ -257,12 +257,26 @@ class Contact:
     tor: Endpoint | None = None
     verified: bool = False
     profile: PublicProfile | None = None
+    retired_keys: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        if len(self.public_key) != 64:
+        if not isinstance(self.public_key, str) or not re.fullmatch(
+            r"[0-9a-fA-F]{64}", self.public_key
+        ):
             raise ValueError("Некорректный публичный ключ")
         bytes.fromhex(self.public_key)
         self.public_key = self.public_key.lower()
+        if (
+            not isinstance(self.retired_keys, list)
+            or len(self.retired_keys) > 256
+            or any(
+                not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key)
+                for key in self.retired_keys
+            )
+            or len(set(self.retired_keys)) != len(self.retired_keys)
+            or self.public_key in self.retired_keys
+        ):
+            raise ValueError("Некорректная история ключей контакта")
         if not self.name.strip() or len(self.name) > 80:
             raise ValueError("Имя должно содержать от 1 до 80 символов")
         if self.direct and self.direct.host.endswith(".onion"):
@@ -280,6 +294,7 @@ class Contact:
         data = asdict(self)
         data.pop("verified")
         data.pop("profile")
+        data.pop("retired_keys")
         data["version"] = 1
         return "easymessage:" + base64.urlsafe_b64encode(canonical(data)).decode().rstrip("=")
 
@@ -293,6 +308,7 @@ class Contact:
             tor=Endpoint(**data["tor"]) if data.get("tor") else None,
             verified=bool(data.get("verified", False)),
             profile=PublicProfile.from_dict(data["profile"]) if data.get("profile") else None,
+            retired_keys=data.get("retired_keys", []),
         )
 
     @classmethod
@@ -311,6 +327,7 @@ class Contact:
                 raise ValueError("Неподдерживаемая версия карточки")
             data["verified"] = False
             data.pop("profile", None)
+            data.pop("retired_keys", None)
             return cls.from_dict(data)
         except (TypeError, KeyError, AttributeError, UnicodeError) as exc:
             raise ValueError("Карточка повреждена") from exc
@@ -327,6 +344,7 @@ class Message:
     size: int = 0
     blob_id: str = ""
     content_hash: str = ""
+    original_peer_id: str = ""
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     created: float = field(default_factory=time.time)
     outgoing: bool = True
@@ -347,6 +365,8 @@ class NetworkSettings:
     socks_port: int = 9050
     tor_enabled: bool = True
     tor_only: bool = False
+    managed_tor: bool = False
+    tor_bridge_mode: str = "auto"
     inbox_peer_mib: int = 256
     inbox_total_mib: int = 1024
     inbox_peer_messages: int = 2000
@@ -354,6 +374,13 @@ class NetworkSettings:
 
     def validate(self) -> None:
         """Reject unusable settings before a listener is restarted."""
+        if type(self.managed_tor) is not bool or self.tor_bridge_mode not in {
+            "auto",
+            "direct",
+            "obfs4",
+            "snowflake",
+        }:
+            raise ValueError("Недопустимая настройка встроенного Tor")
         for value, maximum in (
             (self.inbox_peer_mib, 16384),
             (self.inbox_total_mib, 16384),

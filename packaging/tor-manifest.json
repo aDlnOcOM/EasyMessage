@@ -1,0 +1,20 @@
+{
+  "bundle_version": "16.0",
+  "tor_version": "0.4.9.15",
+  "url": "https://dist.torproject.org/torbrowser/16.0/tor-expert-bundle-windows-x86_64-16.0.tar.gz",
+  "sha256": "2ee123e9167318a3742778ff704e75f01d4780f05a14522d451fe011011077c4",
+  "signing_primary_key": "EF6E286DDA85EA2A4BA7DE684E2C6E8793298290",
+  "signing_subkey": "022DA248432D2A0E0F54E65E316C1FACD62D07D9",
+  "files": {
+    "tor/tor.exe": "1607d98f5d13859077b1b349c55beba76b09acc788f0431fd824d11966fb1074",
+    "tor/pluggable_transports/lyrebird.exe": "6a8f58e82a39510f144bbef5815ece0762c8a632375da810e9d803d610622201",
+    "tor/pluggable_transports/pt_config.json": "3f11d303c30191b3b1d382b9badd882d87fd87550d061f7d25a1b31226fc9b75",
+    "data/geoip": "5f0ebc505ad5a5b219f9c053ce6228c837669364349a1a70c236192dd99a1c3d",
+    "data/geoip6": "d6bc775efb8f970afacbb702ea0c80dbf9e2add32232afcfe3f376a972503b56",
+    "docs/tor.txt": "5dc29ea302cc75db6db4a7c88d7b5d4638b4e0f5f1d2e6d21ce71f707470b766",
+    "docs/lyrebird.txt": "e3364b4d60028936ab48835bd162a669d1693a4ba073e32f79e9e4f3ca819249",
+    "docs/openssl.txt": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a",
+    "docs/libevent.txt": "ff02effc9b331edcdac387d198691bfa3e575e7d244ad10cb826aa51ef085670",
+    "docs/zlib.txt": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
+  }
+}

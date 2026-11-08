@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -118,9 +119,12 @@ class ProfileDialog(QDialog):
 class ContactDialog(QDialog):
     """Import a public card received via an independently trusted channel."""
 
-    def __init__(self, own_key: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, own_key: str, parent: QWidget | None = None, *, retired_keys: tuple[str, ...] = ()
+    ) -> None:
         super().__init__(parent)
         self.own_key = own_key
+        self.retired_keys = retired_keys
         self.contact: Contact | None = None
         self.setWindowTitle("Добавить собеседника")
         self.resize(520, 390)
@@ -155,7 +159,7 @@ class ContactDialog(QDialog):
         """Validate an invitation without inheriting its claimed verification state."""
         try:
             self.contact = Contact.parse_card(self.card.toPlainText())
-            if self.contact.id == self.own_key:
+            if self.contact.id == self.own_key or self.contact.id in self.retired_keys:
                 raise ValueError("Это ваша карточка. Нужна карточка собеседника.")
             self.accept()
         except (ValueError, TypeError, AttributeError) as exc:
@@ -243,6 +247,9 @@ class SettingsDialog(QDialog):
         network_layout.addWidget(group)
         tor = QGroupBox("Резервный транспорт Tor")
         tor_form = QFormLayout(tor)
+        self.managed_tor = QCheckBox("Встроенный Tor · настройка автоматически")
+        self.managed_tor.setChecked(settings.managed_tor)
+        tor_form.addRow(self.managed_tor)
         self.tor_enabled = QCheckBox("Использовать Tor при недоступности прямого P2P")
         self.tor_enabled.setChecked(settings.tor_enabled)
         tor_form.addRow(self.tor_enabled)
@@ -256,13 +263,23 @@ class SettingsDialog(QDialog):
             ("onion_port", "Порт onion-сервиса"),
         ]:
             self._field(tor_form, settings, key, title)
+        self.bridge_mode = QComboBox()
+        for title, mode in (
+            ("Автоматически", "auto"),
+            ("Без мостов", "direct"),
+            ("Мосты obfs4", "obfs4"),
+            ("Snowflake", "snowflake"),
+        ):
+            self.bridge_mode.addItem(title, mode)
+        self.bridge_mode.setCurrentIndex(self.bridge_mode.findData(settings.tor_bridge_mode))
+        tor_form.addRow("Доступ к сети Tor", self.bridge_mode)
+        self.managed_tor.toggled.connect(self._managed_fields)
+        self._managed_fields()
         network_layout.addWidget(tor)
         network_layout.addWidget(
             label(
-                "Tor запускается отдельно. Настройте onion-сервис "
-                "на локальный TCP-порт приложения. "
-                "Карточку нужно передать заново после изменения адресов. Режим «Только Tor» "
-                "ограничивает исходящие подключения; для входящих слушайте 127.0.0.1.",
+                "Встроенный Tor создаёт адрес без настройки маршрутизатора. Для ручного Tor "
+                "выключите автоматическую настройку. В режиме «Только Tor» слушайте 127.0.0.1.",
                 "Muted",
                 True,
             )
@@ -319,6 +336,13 @@ class SettingsDialog(QDialog):
         row.addWidget(save)
         layout.addLayout(row)
 
+    def _managed_fields(self) -> None:
+        automatic = self.managed_tor.isChecked()
+        for name in ("socks_host", "socks_port", "onion_host"):
+            if name in self.fields:
+                self.fields[name].setEnabled(not automatic)
+        self.bridge_mode.setEnabled(automatic)
+
     def _field(self, form: QFormLayout, settings: NetworkSettings, key: str, title: str) -> None:
         value = getattr(settings, key)
         field: QLineEdit | QSpinBox
@@ -347,6 +371,8 @@ class SettingsDialog(QDialog):
             **values,
             tor_enabled=self.tor_enabled.isChecked(),
             tor_only=self.tor_only.isChecked(),
+            managed_tor=self.managed_tor.isChecked(),
+            tor_bridge_mode=self.bridge_mode.currentData(),
         )
         result.validate()
         return result
@@ -355,6 +381,10 @@ class SettingsDialog(QDialog):
         """Export the exact currently edited public connection information."""
         try:
             settings = self.collect()
+            if not settings.advertised_host and not settings.onion_host:
+                raise ValueError(
+                    "В карточке нет адреса. Сохраните настройки и дождитесь адреса Tor."
+                )
             from easymessage.app import own_contact
 
             QApplication.clipboard().setText(own_contact(self.own_key, settings).card())

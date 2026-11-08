@@ -24,6 +24,7 @@ from easymessage.app import seed_demo
 from easymessage.crypto import Identity
 from easymessage.models import Contact, NetworkSettings
 from easymessage.storage import Store
+from easymessage.ui.cards import ConfirmContactKeyDialog, MyCardDialog
 from easymessage.ui.dialogs import ContactDialog, VerifyDialog
 from easymessage.ui.file_dialog import choose_file
 from easymessage.ui.profile_editor import ProfileEditor
@@ -85,6 +86,58 @@ def test_key_verification_requires_manual_comparison(window: MainWindow) -> None
     dialog.confirm.setChecked(True)
     assert confirm_button.isEnabled()
     assert not contact.verified  # Merely opening the dialog never changes trust.
+
+
+def test_contact_key_replacement_requires_a_fresh_confirmation(window: MainWindow) -> None:
+    old = next(iter(window.contacts.values()))
+    new = Contact(SigningKey.generate().verify_key.encode().hex(), old.name)
+    dialog = ConfirmContactKeyDialog(old, new, window)
+    assert not dialog.apply.isEnabled()
+    assert window.store.contacts()[0].id != new.id
+    dialog.confirm.setChecked(True)
+    assert dialog.apply.isEnabled()
+    dialog.reject()
+    assert new.id not in {item.id for item in window.store.contacts()}
+
+
+def test_own_card_cannot_export_an_unroutable_invitation(window: MainWindow) -> None:
+    dialog = MyCardDialog(window.identity.public_key, NetworkSettings(), parent=window)
+    QApplication.clipboard().setText("not replaced on invalid card")
+    assert not dialog.copy.isEnabled()
+    dialog.copy_card()
+    assert QApplication.clipboard().text() == "not replaced on invalid card"
+    dialog.set_card(window.identity.public_key, NetworkSettings(onion_host="a" * 56 + ".onion"))
+    assert dialog.copy.isEnabled()
+    dialog.copy_card()
+    card = Contact.parse_card(QApplication.clipboard().text())
+    assert card.id == window.identity.public_key and card.tor is not None
+    dialog.set_busy(True)
+    assert not dialog.copy.isEnabled() and not dialog.rotate.isEnabled()
+    dialog.reject()
+    assert dialog.busy
+    dialog.set_busy(False)
+    dialog.reject()
+
+
+def test_old_own_card_is_not_imported_as_another_person(window: MainWindow) -> None:
+    old_key = SigningKey.generate().verify_key.encode().hex()
+    dialog = ContactDialog(window.identity.public_key, window, retired_keys=(old_key,))
+    dialog.card.setPlainText(Contact(old_key, "old self").card())
+    dialog.import_card()
+    assert dialog.result() == 0 and "ваша карточка" in dialog.error.text()
+
+
+def test_identity_refresh_preserves_contacts_and_composer(window: MainWindow) -> None:
+    window.contact_list.setCurrentRow(0)
+    window.composer.setPlainText("draft before key change")
+    before = window.store.contacts()
+    replacement = Identity(
+        SigningKey.generate(), window.identity.storage_key, (window.identity.public_key,)
+    )
+    window._event("identity", replacement)
+    assert window.identity is replacement
+    assert window.store.contacts() == before
+    assert window.composer.toPlainText() == "draft before key change"
 
 
 def test_file_picker_keeps_timers_running_and_cancel_does_nothing(window: MainWindow) -> None:

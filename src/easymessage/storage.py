@@ -92,7 +92,80 @@ class Store:
 
     def save_contact(self, contact: Contact) -> None:
         """Persist contact identity, routes and manual fingerprint verification."""
-        self._put("contact", contact.id, asdict(contact))
+        with self._lock:
+            if self.resolve_peer(contact.id) != contact.id:
+                raise ValueError("Это прежний ключ уже обновлённого контакта")
+            self._put("contact", contact.id, asdict(contact))
+
+    def resolve_peer(self, peer: str) -> str:
+        """Resolve an explicitly approved contact-key replacement without trusting names."""
+        with self._lock:
+            seen: set[str] = set()
+            while True:
+                if peer in seen or len(seen) > 256:
+                    raise ValueError("Повреждена история ключей контакта")
+                seen.add(peer)
+                row = self._db.execute(
+                    "SELECT payload FROM records WHERE kind='peer_alias' AND id=?", (peer,)
+                ).fetchone()
+                if row is None:
+                    return peer
+                data = self._open("peer_alias", peer, row[0])
+                target = data.get("target")
+                if not isinstance(target, str) or len(target) != 64:
+                    raise ValueError("Повреждена история ключей контакта")
+                bytes.fromhex(target)
+                peer = target
+
+    def replace_contact_key(
+        self, old_key: str, contact: Contact, *, verified_new_key: bool = False
+    ) -> Contact:
+        """Replace a peer key atomically after explicit approval, preserving history provenance."""
+        if type(verified_new_key) is not bool:
+            raise ValueError("Некорректное подтверждение ключа")
+        incoming = Contact.from_dict(asdict(contact))
+        with self._lock:
+            contacts = {item.id: item for item in self.contacts()}
+            old = contacts.get(old_key)
+            if old is None or incoming.id == old_key:
+                raise ValueError("Выберите контакт с прежним ключом")
+            if incoming.id in contacts or self.resolve_peer(incoming.id) != incoming.id:
+                raise ValueError("Этот ключ уже добавлен или ранее заменён")
+            if incoming.id in old.retired_keys or len(old.retired_keys) >= 256:
+                raise ValueError("Нельзя вернуть прежний ключ контакта")
+            replacement = replace(
+                incoming,
+                verified=verified_new_key,
+                retired_keys=[*old.retired_keys, old_key],
+                profile=replace(old.profile, name=incoming.name) if old.profile else None,
+            )
+            with self._db:
+                while rows := self._db.execute(
+                    "SELECT id, payload FROM records WHERE kind='message' AND peer=? LIMIT 64",
+                    (old_key,),
+                ).fetchall():
+                    for key, payload in rows:
+                        message = Message(**self._open("message", key, payload))
+                        if message.peer_id != old_key:
+                            raise ValueError("Индекс собеседника в истории подменён")
+                        message.original_peer_id = message.original_peer_id or old_key
+                        message.peer_id = replacement.id
+                        self._db.execute(
+                            "UPDATE records SET peer=?, payload=? WHERE kind='message' AND id=?",
+                            (replacement.id, self._seal("message", key, asdict(message)), key),
+                        )
+                self._db.execute("DELETE FROM records WHERE kind='contact' AND id=?", (old_key,))
+                self._db.execute(
+                    "INSERT INTO records VALUES ('contact', ?, '', ?)",
+                    (replacement.id, self._seal("contact", replacement.id, asdict(replacement))),
+                )
+                self._db.execute(
+                    "INSERT INTO records VALUES ('peer_alias', ?, '', ?)",
+                    (old_key, self._seal("peer_alias", old_key, {"target": replacement.id})),
+                )
+            self._outbox = None
+            self._inbox_usage = None
+            return replacement
 
     def contacts(self) -> list[Contact]:
         """Load all contacts from encrypted storage."""
@@ -101,6 +174,10 @@ class Store:
     def save_message(self, message: Message) -> None:
         """Persist a message and its current delivery status."""
         with self._lock:
+            resolved = self.resolve_peer(message.peer_id)
+            if resolved != message.peer_id:
+                message.original_peer_id = message.original_peer_id or message.peer_id
+                message.peer_id = resolved
             self._bind_attachment(message)
             self._put("message", message.id, asdict(message), message.peer_id)
             self._update_outbox(message)
@@ -148,6 +225,8 @@ class Store:
     def receive(self, message: Message, attachment: bytes | None = None) -> bool:
         """Commit a received message once; retransmissions are acknowledged again."""
         with self._lock:
+            if self.resolve_peer(message.peer_id) != message.peer_id:
+                raise ValueError("Прежний ключ контакта больше не принимается")
             existing = self.message(message.id)
             if existing:
                 if any(
@@ -410,6 +489,22 @@ class Store:
             settings.name = LocalProfile.from_dict(profiles[0]).public.name
         return settings
 
+    def configure_automatic_tor(self) -> None:
+        """Enable the bundled route once for profiles without an existing manual onion service."""
+        rows = self._list("settings")
+        if not rows or "managed_tor" not in rows[0]:
+            settings = self.settings()
+            settings.managed_tor = settings.tor_enabled and not settings.onion_host
+            self.save_settings(settings)
+
+    def set_managed_onion(self, hostname: str) -> None:
+        """Publish the generated address without overwriting concurrent user settings."""
+        with self._lock:
+            settings = self.settings()
+            if settings.managed_tor and settings.tor_enabled:
+                settings.onion_host = hostname
+                self.save_settings(settings)
+
     def save_settings(self, settings: NetworkSettings) -> None:
         """Persist validated network settings encrypted at rest."""
         settings.validate()
@@ -459,3 +554,18 @@ class Store:
         """Persist validated audio preferences encrypted inside the local profile."""
         settings.validate()
         self._put("audio_settings", "local", asdict(settings))
+
+    def tor_service_key(self) -> str:
+        """Read the onion-service private key from authenticated encrypted storage."""
+        rows = self._list("tor_service")
+        return str(rows[0]["key"]) if rows else ""
+
+    def save_tor_service_key(self, key: str) -> None:
+        """Keep the onion-service identity encrypted independently of process cache data."""
+        import base64
+
+        if not key.startswith("ED25519-V3:") or len(key) > 128:
+            raise ValueError("Некорректный ключ onion-сервиса")
+        if len(base64.b64decode(key.split(":", 1)[1], validate=True)) != 64:
+            raise ValueError("Некорректный ключ onion-сервиса")
+        self._put("tor_service", "local", {"key": key})

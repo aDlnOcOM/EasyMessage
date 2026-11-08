@@ -9,7 +9,7 @@ import hashlib
 import os
 import secrets
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
 
@@ -22,6 +22,7 @@ from nacl.signing import SigningKey, VerifyKey
 from easymessage.models import canonical, decode_object
 
 DOMAIN = b"EasyMessage/1/handshake/"
+MAX_VAULT_SIZE = 64 * 1024
 
 
 @dataclass
@@ -30,6 +31,7 @@ class Identity:
 
     signing_key: SigningKey
     storage_key: bytes
+    retired_keys: tuple[str, ...] = ()
 
     @property
     def public_key(self) -> str:
@@ -43,17 +45,12 @@ class Identity:
             raise ValueError("Используйте пароль длиной не менее 10 символов")
         folder.mkdir(parents=True, exist_ok=True)
         identity = cls(SigningKey.generate(), secrets.token_bytes(SecretBox.KEY_SIZE))
-        salt = secrets.token_bytes(pwhash.argon2id.SALTBYTES)
-        key = _password_key(password, salt)
-        payload = canonical(
-            {"seed": identity.signing_key.encode().hex(), "storage": identity.storage_key.hex()}
-        )
-        vault = {"version": 1, "salt": salt.hex(), "data": SecretBox(key).encrypt(payload).hex()}
+        vault = _encode_vault(identity, password)
         # Publish only a complete vault, and never replace an existing identity.
         handle, temporary = tempfile.mkstemp(prefix=".identity-", dir=folder)
         try:
             with os.fdopen(handle, "wb") as stream:
-                stream.write(canonical(vault))
+                stream.write(vault)
                 stream.flush()
                 os.fsync(stream.fileno())
             if os.name == "nt":
@@ -68,20 +65,90 @@ class Identity:
     def unlock(cls, folder: Path, password: str) -> Self:
         """Unlock a profile; authentication failure never resets the identity."""
         try:
-            with (folder / "identity.json").open("rb") as stream:
-                raw = stream.read(4097)
-            if len(raw) > 4096:
-                raise ValueError("Повреждённый профиль")
+            raw = _read_vault(folder)
             vault = decode_object(raw)
             if type(vault.get("version")) is not int or vault["version"] != 1:
                 raise ValueError("Неподдерживаемая версия профиля")
             key = _password_key(password, hex_field(vault, "salt", 16))
             payload = decode_object(SecretBox(key).decrypt(bytes.fromhex(vault["data"])))
-            return cls(
+            identity = cls(
                 SigningKey(hex_field(payload, "seed", 32)), hex_field(payload, "storage", 32)
             )
+            retired = payload.get("retired_keys", [])
+            if not isinstance(retired, list) or len(retired) > 256:
+                raise ValueError("Повреждена история ключей")
+            keys = [hex_field({"key": key}, "key", 32).hex() for key in retired]
+            if len(set(keys)) != len(keys) or identity.public_key in keys:
+                raise ValueError("Повреждена история ключей")
+            identity.retired_keys = tuple(keys)
+            return identity
         except (CryptoError, ValueError, KeyError, TypeError) as exc:
             raise ValueError("Неверный пароль или повреждённый профиль") from exc
+
+    def prepare_rotation(self, folder: Path, password: str) -> "PreparedIdentity":
+        """Verify the password and prepare a fresh signing key without touching stored data."""
+        expected = hashlib.sha256(_read_vault(folder)).digest()
+        unlocked = Identity.unlock(folder, password)
+        if unlocked.public_key != self.public_key or not secrets.compare_digest(
+            unlocked.storage_key, self.storage_key
+        ):
+            raise ValueError("Открытый профиль не совпадает с файлом ключей")
+        if len(unlocked.retired_keys) >= 256:
+            raise ValueError("Достигнут лимит смен ключа этого профиля")
+        candidate = Identity(
+            SigningKey.generate(), self.storage_key, (*unlocked.retired_keys, self.public_key)
+        )
+        return PreparedIdentity(folder, expected, candidate, _encode_vault(candidate, password))
+
+
+@dataclass
+class PreparedIdentity:
+    """Password-verified identity replacement, published only after network suspension."""
+
+    folder: Path
+    expected: bytes = field(repr=False)
+    identity: Identity = field(repr=False)
+    encrypted: bytes = field(repr=False)
+
+    def commit(self) -> Identity:
+        """Atomically replace a complete vault, refusing a stale or externally changed profile."""
+        if hashlib.sha256(_read_vault(self.folder)).digest() != self.expected:
+            raise ValueError("Файл ключей изменился. Откройте профиль заново.")
+        handle, temporary = tempfile.mkstemp(prefix=".identity-", dir=self.folder)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(self.encrypted)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if hashlib.sha256(_read_vault(self.folder)).digest() != self.expected:
+                raise ValueError("Файл ключей изменился. Откройте профиль заново.")
+            os.replace(temporary, self.folder / "identity.json")
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        return self.identity
+
+
+def _read_vault(folder: Path) -> bytes:
+    with (folder / "identity.json").open("rb") as stream:
+        data = stream.read(MAX_VAULT_SIZE + 1)
+    if len(data) > MAX_VAULT_SIZE:
+        raise ValueError("Повреждённый профиль")
+    return data
+
+
+def _encode_vault(identity: Identity, password: str) -> bytes:
+    salt = secrets.token_bytes(pwhash.argon2id.SALTBYTES)
+    key = _password_key(password, salt)
+    payload = canonical(
+        {
+            "seed": identity.signing_key.encode().hex(),
+            "storage": identity.storage_key.hex(),
+            "retired_keys": list(identity.retired_keys),
+        }
+    )
+    return canonical(
+        {"version": 1, "salt": salt.hex(), "data": SecretBox(key).encrypt(payload).hex()}
+    )
 
 
 def _password_key(password: str, salt: bytes) -> bytes:

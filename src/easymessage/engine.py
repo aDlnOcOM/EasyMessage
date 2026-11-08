@@ -37,6 +37,7 @@ from easymessage.models import (
     safe_filename,
 )
 from easymessage.storage import Store
+from easymessage.tor import ManagedTor
 from easymessage.transport import (
     HANDSHAKE_LIMIT,
     Stream,
@@ -89,8 +90,11 @@ class Messenger:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._connectors: dict[str, asyncio.Task[Any]] = {}
         self._stopping = False
+        self._identity_changing = False
+        self._tor: ManagedTor | None = None
         self._generation = 0
         self._settings_lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
         self._admissions: OrderedDict[asyncio.StreamWriter, asyncio.Task[Any]] = OrderedDict()
         self._budgets: dict[str, InboundBudget] = {}
         self._limit_notices: set[str] = set()
@@ -131,7 +135,7 @@ class Messenger:
         raise OSError("Не удалось открыть отдельное соединение для голоса")
 
     def _current_generation(self, generation: int) -> bool:
-        return not self._stopping and generation == self._generation
+        return not self._stopping and not self._identity_changing and generation == self._generation
 
     async def _checked_stream(self, coroutine: Any, generation: int) -> Stream:
         reader, writer = await coroutine
@@ -149,6 +153,15 @@ class Messenger:
 
     async def start(self) -> None:
         """Start the listener and reconnect workers for all known contacts."""
+        async with self._start_lock:
+            if self._stopping:
+                return
+            if self._server is not None:
+                await self.refresh_contacts()
+                return
+            await self._start_listener()
+
+    async def _start_listener(self) -> None:
         self.settings.validate()
         generation, settings = self._generation, self.settings
         try:
@@ -171,11 +184,68 @@ class Messenger:
             )
             self.emit("listener", {"ok": False, "port": self.settings.port})
         await self.refresh_contacts()
+        if self._server is not None and self.settings.managed_tor and self.settings.tor_enabled:
+            self._spawn(self._run_tor(generation))
+        elif self.settings.managed_tor and self.settings.tor_enabled:
+            self.emit(
+                "tor",
+                {
+                    "state": "error",
+                    "progress": 0,
+                    "reason": "Локальный порт занят. Измените TCP-порт в настройках.",
+                },
+            )
 
-    async def refresh_contacts(self) -> None:
+    async def _run_tor(self, generation: int) -> None:
+        while self._current_generation(generation):
+            tor = self._tor = ManagedTor(self.store, self.emit)
+            try:
+                if self._server is None or not self._server.sockets:
+                    raise OSError("Локальный порт не открыт")
+                local_host = str(self._server.sockets[0].getsockname()[0])
+                endpoint = await tor.start(
+                    self.settings.port,
+                    self.settings.onion_port,
+                    self.settings.tor_bridge_mode,
+                    local_host=local_host,
+                )
+                if not self._current_generation(generation):
+                    return
+                self.settings = replace(
+                    self.settings,
+                    socks_host="127.0.0.1",
+                    socks_port=endpoint.socks_port,
+                    onion_host=endpoint.onion_host,
+                )
+                await asyncio.to_thread(self.store.set_managed_onion, endpoint.onion_host)
+                if self._current_generation(generation):
+                    self.emit("card", None)
+                if tor.monitor:
+                    await tor.monitor
+            except asyncio.CancelledError:
+                raise
+            except (OSError, ValueError, TimeoutError):
+                self.emit(
+                    "tor",
+                    {
+                        "state": "error",
+                        "progress": tor.progress,
+                        "reason": "Tor недоступен. Проверьте интернет или выберите мосты.",
+                    },
+                )
+            finally:
+                await tor.stop()
+                if self._tor is tor:
+                    self._tor = None
+            await asyncio.sleep(10)
+
+    async def refresh_contacts(self, *, restart: bool = False) -> None:
         """Ensure every saved contact has an independent reconnect worker."""
         for contact in await asyncio.to_thread(self.store.contacts):
             task = self._connectors.get(contact.id)
+            if restart and contact.id not in self.links and task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
             if task is None or task.done():
                 self._connectors[contact.id] = self._spawn(self._reconnect(contact.id))
 
@@ -186,42 +256,95 @@ class Messenger:
             await asyncio.to_thread(self.store.save_settings, settings)
             if self._stopping:
                 return
-            # Invalidate every in-flight chat/media operation before the next await.
-            self._generation += 1
             self.settings = replace(settings)
             self._budgets.clear()
             self._limit_notices.clear()
-            if self._server:
-                self._server.close()
-                await self._server.wait_closed()
-                self._server = None
-            for link in list(self.links.values()):
-                link.writer.transport.abort()
-            self._abort_admissions()
-            if self.voice.current:
-                await self.voice.peer_disconnected(self.voice.current.peer)
-            tasks = list(self._tasks)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            self.links.clear()
-            self._connectors.clear()
+            await self._disconnect_network()
             if not self._stopping:
                 await self.start()
             self.emit("changed", None)
+
+    async def _disconnect_network(self) -> None:
+        self._generation += 1
+        if self._server:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        for link in list(self.links.values()):
+            link.writer.transport.abort()
+        self._abort_admissions()
+        if self.voice.current:
+            await self.voice.peer_disconnected(self.voice.current.peer)
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.links.clear()
+        self._connectors.clear()
+
+    async def rotate_identity(self, password: str) -> None:
+        """Replace only the local signing identity after password verification and network pause."""
+        async with self._settings_lock:
+            prepared = await asyncio.to_thread(
+                self.identity.prepare_rotation, self.store.folder, password
+            )
+            if self._stopping:
+                raise ValueError("Приложение завершает работу")
+            self._identity_changing = True
+            self.emit("identity_changing", None)
+            try:
+                await self._disconnect_network()
+                if self._stopping:
+                    raise ValueError("Приложение завершает работу")
+                # Shield the file replacement from cancellation. If shutdown arrives after
+                # publication, memory must still adopt the identity already present on disk.
+                worker = asyncio.get_running_loop().run_in_executor(None, prepared.commit)
+                cancelled = False
+                while True:
+                    try:
+                        replacement = await asyncio.shield(worker)
+                        break
+                    except asyncio.CancelledError:
+                        cancelled = True
+                self.identity = replacement
+                self.emit("identity", replacement)
+                if cancelled:
+                    raise asyncio.CancelledError
+            finally:
+                self._identity_changing = False
+                if not self._stopping:
+                    await self.start()
+
+    async def replace_contact(self, old_key: str, contact: Contact) -> None:
+        """Apply a manually verified contact key while retiring all old network sessions."""
+        if contact.id == self.identity.public_key or contact.id in self.identity.retired_keys:
+            raise ValueError("Это ваша карточка. Нужна карточка собеседника.")
+        async with self._settings_lock:
+            self._identity_changing = True
+            self.emit("identity_changing", None)
+            try:
+                await self._disconnect_network()
+                await asyncio.to_thread(
+                    self.store.replace_contact_key, old_key, contact, verified_new_key=True
+                )
+                self.emit("contact_replaced", {"old": old_key, "new": contact.id})
+            finally:
+                self._identity_changing = False
+                if not self._stopping:
+                    await self.start()
 
     async def queue_text(self, peer: str, text: str) -> None:
         """Persist text before it is eligible for network delivery."""
         text = text.strip()
         if not text or len(text) > MAX_TEXT_SIZE:
             raise ValueError(f"Сообщение должно содержать от 1 до {MAX_TEXT_SIZE} символов")
-        await self._require_peer(peer)
+        peer = (await self._require_peer(peer, resolve_alias=True)).id
         await asyncio.to_thread(self.store.save_message, Message(peer, text=text))
         self.emit("changed", peer)
 
     async def queue_file(self, peer: str, path: Path) -> None:
         """Read a bounded file off the UI thread and enqueue its encrypted blob."""
-        await self._require_peer(peer)
+        peer = (await self._require_peer(peer, resolve_alias=True)).id
 
         def load() -> bytes:
             with path.open("rb") as stream:
@@ -243,7 +366,9 @@ class Messenger:
             raise
         self.emit("changed", peer)
 
-    async def _require_peer(self, peer: str) -> Contact:
+    async def _require_peer(self, peer: str, *, resolve_alias: bool = False) -> Contact:
+        if resolve_alias:
+            peer = await asyncio.to_thread(self.store.resolve_peer, peer)
         for contact in await asyncio.to_thread(self.store.contacts):
             if contact.id == peer:
                 return contact
@@ -415,10 +540,18 @@ class Messenger:
             contact = await self._require_peer(peer)
             self.emit("peer", {"id": peer, "state": "connecting", "route": ""})
             routes = []
+            reason = "В карточке нет доступного адреса. Попросите обновлённую карточку."
             if contact.direct and not self.settings.tor_only:
                 routes.append(False)
-            if contact.tor and self.settings.tor_enabled:
+            tor_starting = self.settings.managed_tor and (self._tor is None or not self._tor.ready)
+            if contact.tor and self.settings.tor_enabled and not tor_starting:
                 routes.append(True)
+            elif contact.tor and tor_starting:
+                reason = (
+                    "Локальный порт занят. Измените TCP-порт в настройках."
+                    if self._server is None
+                    else "Tor запускается. Ожидаем готовности сети."
+                )
             for tor in routes:
                 if peer in self.links or self._stopping:
                     break
@@ -427,10 +560,19 @@ class Messenger:
                     delay = 1
                 except asyncio.CancelledError:
                     raise
+                except (ValueError, CryptoError):
+                    reason = "Не подтверждён ключ соединения. Проверьте актуальность карточки."
+                    logger.debug("Peer authentication failed", exc_info=True)
+                except (OSError, TimeoutError):
+                    reason = (
+                        "Tor не смог подключиться к собеседнику. Убедитесь, что он в сети."
+                        if tor
+                        else "Прямой адрес недоступен через интернет. Нужен входящий порт или Tor."
+                    )
                 except Exception:
                     logger.debug("Connection attempt failed", exc_info=True)
             if peer not in self.links:
-                self.emit("peer", {"id": peer, "state": "offline", "route": ""})
+                self.emit("peer", {"id": peer, "state": "offline", "route": "", "reason": reason})
             await asyncio.sleep(delay + secrets.randbelow(500) / 1000)
             delay = min(delay * 2, 20)
 

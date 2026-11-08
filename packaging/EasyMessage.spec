@@ -2,9 +2,18 @@
 from pathlib import Path
 import os
 import sys
+import json
+import hashlib
 from importlib.metadata import distribution
 
 project_root = Path(SPECPATH).parent
+tor_manifest = json.loads((project_root / "packaging/tor-manifest.json").read_text(encoding="utf-8"))
+tor_data = []
+for relative, expected in tor_manifest["files"].items():
+    source = project_root / ".cache/tor-runtime" / relative
+    if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != expected:
+        raise RuntimeError("Run: uv run python scripts/fetch_tor.py")
+    tor_data.append((str(source), "tor-runtime/" + Path(relative).parent.as_posix()))
 # Keep unrelated native toolchains out of DLL discovery (for example Poppler's
 # version-suffixed ICU is incompatible with Qt's Windows-system ICU imports).
 windows = Path(os.environ["WINDIR"])
@@ -17,7 +26,7 @@ analysis = Analysis(
     [str(project_root / "main.py")],
     pathex=[str(project_root / "src")],
     binaries=[(str(next(Path(str(distribution("av").locate_file("av.libs"))).glob("libopus*.dll"))), "native")],
-    datas=[],
+    datas=tor_data,
     hiddenimports=["_cffi_backend"],
     hookspath=[],
     hooksconfig={},

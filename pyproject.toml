@@ -1,6 +1,6 @@
 [project]
 name = "easymessage"
-version = "0.2.0a3"
+version = "0.3.0a1"
 description = "Private, local-first Windows messenger"
 requires-python = ">=3.12"
 dependencies = [
