@@ -50,14 +50,11 @@ class ProfileDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(36, 36, 36, 32)
         layout.setSpacing(18)
-        layout.addWidget(label("EASYMESSAGE  /  PRIVATE BY DESIGN", "Eyebrow"))
-        layout.addWidget(
-            label("Ваше личное пространство" if self.is_new else "С возвращением", "Title")
-        )
+        layout.addWidget(label("EASYMESSAGE", "Eyebrow"))
+        layout.addWidget(label("Создать профиль" if self.is_new else "Открыть профиль", "Title"))
         layout.addWidget(
             label(
-                "Без регистрации и номера телефона. Пароль защищает ключи, "
-                "историю и файлы на этом устройстве."
+                "Пароль защищает ключи и локальную историю."
                 if self.is_new
                 else "Введите пароль, чтобы открыть ключи и локальную историю.",
                 "Muted",
@@ -92,7 +89,6 @@ class ProfileDialog(QDialog):
         self.password.returnPressed.connect(self.unlock)
         self.confirm.returnPressed.connect(self.unlock)
         layout.addWidget(button)
-        layout.addWidget(label("Ключи остаются у вас. Всегда.", "Muted"))
 
     def unlock(self) -> None:
         """Authenticate the vault before allowing access to any history."""
@@ -175,7 +171,7 @@ class VerifyDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 28, 28, 28)
         layout.setSpacing(16)
-        layout.addWidget(label("Убедитесь, что это вы", "Title"))
+        layout.addWidget(label("Проверка ключей", "Title"))
         layout.addWidget(
             label(
                 "Сравните оба отпечатка при личной встрече или по другому доверенному каналу. "

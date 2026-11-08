@@ -61,7 +61,7 @@ def seed_demo(store: Store) -> None:
         LocalProfile(
             public=PublicProfile(
                 name="Алексей",
-                about="Создаю простые вещи. Ценю приватность и хорошие разговоры.",
+                about="Фотография и велопрогулки.",
                 avatar=demo_avatar,
             )
         )
@@ -74,7 +74,7 @@ def seed_demo(store: Store) -> None:
             verified=True,
             profile=PublicProfile(
                 name="Александра Морозова",
-                about="Прогулки, маленькие путешествия и разговоры без спешки.",
+                about="Фотография и путешествия.",
                 avatar=demo_avatar,
                 color="#c3a2ee",
                 cover="waves",
@@ -285,11 +285,14 @@ def main(argv: list[str] | None = None) -> int:
         identity = dialog.identity
     try:
         store = Store(folder, identity.storage_key)
+        attachments_ready = store.upgrade_attachments()
         if not temporary and dialog.is_new:
             store.save_profile(LocalProfile(public=PublicProfile(name=dialog.display_name)))
         if temporary and not args.empty:
             seed_demo(store)
         window = MainWindow(identity, store, demo=args.demo)
+        if not attachments_ready:
+            window.notify("Некоторые вложения повреждены или отсутствуют", error=True)
         window.show()
         if args.demo and not args.empty:
             window.contact_list.setCurrentRow(0)

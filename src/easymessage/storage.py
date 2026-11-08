@@ -1,6 +1,7 @@
 """Transactional, encrypted local history and durable outbox."""
 
-import json
+import hashlib
+import os
 import sqlite3
 import threading
 import uuid
@@ -8,17 +9,23 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
+from nacl.exceptions import CryptoError
 from nacl.secret import SecretBox
 
 from easymessage.audio import AudioSettings
 from easymessage.models import (
+    MAX_FILE_SIZE,
     Contact,
     LocalProfile,
     Message,
     NetworkSettings,
     PublicProfile,
     canonical,
+    decode_object,
+    safe_filename,
 )
+
+BLOB_DOMAIN = b"EasyMessage/blob/2\x00"
 
 
 class Store:
@@ -46,7 +53,7 @@ class Store:
         return bytes(self._box.encrypt(canonical({"kind": kind, "id": key, "value": value})))
 
     def _open(self, kind: str, key: str, data: bytes) -> dict[str, Any]:
-        value = json.loads(self._box.decrypt(data))
+        value = decode_object(self._box.decrypt(data))
         if value["kind"] != kind or value["id"] != key:
             raise ValueError("Запись истории подменена")
         return dict(value["value"])
@@ -88,12 +95,35 @@ class Store:
 
     def save_message(self, message: Message) -> None:
         """Persist a message and its current delivery status."""
+        self._bind_attachment(message)
         self._put("message", message.id, asdict(message), message.peer_id)
+
+    def _bind_attachment(self, message: Message) -> None:
+        if message.blob_id:
+            data = self.read_blob(message.blob_id, message.content_hash)
+            message.content_hash = hashlib.sha256(data).hexdigest()
 
     def receive(self, message: Message) -> bool:
         """Commit a received message once; retransmissions are acknowledged again."""
+        self._bind_attachment(message)
         sealed = self._seal("message", message.id, asdict(message))
         with self._lock, self._db:
+            existing = self.message(message.id)
+            if existing:
+                if any(
+                    getattr(existing, name) != getattr(message, name)
+                    for name in (
+                        "peer_id",
+                        "outgoing",
+                        "text",
+                        "kind",
+                        "filename",
+                        "size",
+                        "content_hash",
+                    )
+                ):
+                    raise ValueError("Конфликт идентификаторов сообщений")
+                return False
             cursor = self._db.execute(
                 "INSERT OR IGNORE INTO records VALUES ('message', ?, ?, ?)",
                 (message.id, message.peer_id, sealed),
@@ -121,7 +151,15 @@ class Store:
 
     def pending(self, peer: str) -> list[Message]:
         """Return durable messages that have no authenticated delivery acknowledgement."""
-        return [m for m in self.messages(peer) if m.outgoing and m.status != "delivered"]
+        return [m for m in self.messages(peer) if m.outgoing and m.status == "queued"]
+
+    def fail_attachment(self, message_id: str) -> None:
+        """Keep an unavailable outgoing file in history without blocking other messages."""
+        with self._lock:
+            message = self.message(message_id)
+            if message and message.outgoing and message.status == "queued":
+                message.status = "failed"
+                self._put("message", message.id, asdict(message), message.peer_id)
 
     def acknowledge(self, peer: str, message_id: str) -> bool:
         """Mark only an outgoing message for this authenticated peer as delivered."""
@@ -138,23 +176,85 @@ class Store:
             if not message.outgoing:
                 return False
             message.status = "delivered"
-            self.save_message(message)
+            self._put("message", message.id, asdict(message), message.peer_id)
             return True
 
     def save_blob(self, data: bytes) -> str:
         """Store attachment bytes under a random, non-user-controlled identifier."""
+        if len(data) > MAX_FILE_SIZE:
+            raise ValueError("Слишком большой файл")
         blob_id = str(uuid.uuid4())
         path = self.blobs / blob_id
-        with path.open("xb") as stream:
-            stream.write(self._box.encrypt(data))
+        try:
+            with path.open("xb") as stream:
+                stream.write(
+                    self._box.encrypt(BLOB_DOMAIN + blob_id.encode("ascii") + b"\x00" + data)
+                )
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
         return blob_id
 
-    def read_blob(self, blob_id: str) -> bytes:
+    def read_blob(self, blob_id: str, expected_hash: str = "") -> bytes:
         """Authenticate and decrypt an attachment without writing plaintext to disk."""
+        data = self._read_blob(blob_id)
+        prefix = BLOB_DOMAIN + blob_id.encode("ascii") + b"\x00"
+        if data.startswith(prefix) and (
+            not expected_hash or hashlib.sha256(data[len(prefix) :]).hexdigest() == expected_hash
+        ):
+            data = data[len(prefix) :]
+        elif not expected_hash:
+            raise ValueError("Файл подменён или требует обновления формата")
+        if expected_hash and hashlib.sha256(data).hexdigest() != expected_hash:
+            raise ValueError("Содержимое файла подменено")
+        return data
+
+    def _read_blob(self, blob_id: str) -> bytes:
         uuid.UUID(blob_id)
         if str(uuid.UUID(blob_id)) != blob_id:
             raise ValueError("Некорректный идентификатор файла")
-        return bytes(self._box.decrypt((self.blobs / blob_id).read_bytes()))
+        limit = MAX_FILE_SIZE + len(BLOB_DOMAIN) + 37 + SecretBox.NONCE_SIZE + SecretBox.MACBYTES
+        with (self.blobs / blob_id).open("rb") as stream:
+            encrypted = stream.read(limit + 1)
+        if len(encrypted) > limit:
+            raise ValueError("Слишком большой файл")
+        return bytes(self._box.decrypt(encrypted))
+
+    def upgrade_attachments(self) -> bool:
+        """Bind legacy attachments to their IDs and authenticated message records."""
+        complete = True
+        for message in self.messages():
+            if not message.blob_id or message.content_hash:
+                continue
+            try:
+                # Unbound legacy bytes can start with any prefix; do not guess their format.
+                data = self._read_blob(message.blob_id)
+                prefix = BLOB_DOMAIN + message.blob_id.encode("ascii") + b"\x00"
+                message.content_hash = hashlib.sha256(data).hexdigest()
+                message.filename = safe_filename(message.filename)
+                # Persist the digest first so an interrupted migration can be resumed safely.
+                self._put("message", message.id, asdict(message), message.peer_id)
+                path = self.blobs / message.blob_id
+                temporary = path.with_suffix(".upgrade")
+                try:
+                    with temporary.open("wb") as stream:
+                        stream.write(self._box.encrypt(prefix + data))
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    temporary.replace(path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            except (OSError, CryptoError, ValueError):
+                complete = False
+        return complete
+
+    def discard_blob(self, blob_id: str) -> None:
+        """Remove a newly written attachment after its message could not be committed."""
+        if str(uuid.UUID(blob_id)) != blob_id:
+            raise ValueError("Некорректный идентификатор файла")
+        (self.blobs / blob_id).unlink(missing_ok=True)
 
     def settings(self) -> NetworkSettings:
         """Load profile network settings or use safe initial defaults."""

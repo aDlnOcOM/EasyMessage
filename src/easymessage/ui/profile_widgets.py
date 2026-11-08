@@ -276,7 +276,7 @@ class AvatarCropDialog(QDialog):
         self.result_avatar = ""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
-        layout.addWidget(label("Ваш лучший ракурс", "Title"))
+        layout.addWidget(label("Кадрирование", "Title"))
         layout.addWidget(label("Перетащите фото и выберите масштаб.", "Muted"))
         self.canvas = CropCanvas(image)
         layout.addWidget(self.canvas, 0, Qt.AlignmentFlag.AlignHCenter)

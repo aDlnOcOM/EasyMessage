@@ -5,7 +5,6 @@ import base64
 import contextlib
 import hashlib
 import hmac
-import json
 import secrets
 import time
 import uuid
@@ -15,7 +14,7 @@ from typing import Any
 
 from easymessage.audio import MAX_OPUS_PACKET
 from easymessage.crypto import SessionCipher
-from easymessage.models import canonical
+from easymessage.models import canonical, decode_object
 from easymessage.transport import Stream, close_stream, read_frame, write_frame
 
 VOICE_CAPABILITY = "voice-opus-v1"
@@ -84,6 +83,7 @@ class VoiceService:
         self.initiates_media = initiates_media or (lambda _: True)
         self.current: Call | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._stopped = False
 
     def _spawn(self, coroutine: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coroutine)
@@ -107,6 +107,8 @@ class VoiceService:
 
     async def invite(self, peer: str) -> None:
         """Ring an online compatible peer without opening either microphone."""
+        if self._stopped:
+            raise ValueError("Приложение завершает работу")
         if self.current:
             raise ValueError("Сначала завершите текущий звонок")
         call = Call(peer, str(uuid.uuid4()), secrets.token_bytes(32), False, "outgoing")
@@ -135,6 +137,8 @@ class VoiceService:
 
     async def receive_signal(self, peer: str, data: dict[str, Any]) -> None:
         """Handle control messages only after the chat transport authenticated the peer."""
+        if self._stopped:
+            return
         kind = data["type"]
         call_id = str(uuid.UUID(data["id"]))
         if kind == "call_invite":
@@ -174,9 +178,11 @@ class VoiceService:
             call.remote_muted = data.get("muted") is True
             self._state(call, call.state)
 
-    async def accept(self) -> None:
+    async def accept(self, call_id: str | None = None) -> None:
         """Consent to the current incoming call; capture still waits for authenticated media."""
         call = self.current
+        if call_id is not None and (call is None or call.id != call_id):
+            return
         if not call or not call.incoming or call.state != "incoming":
             raise ValueError("Входящий звонок уже завершён")
         self._state(call, "connecting")
@@ -184,13 +190,17 @@ class VoiceService:
         if self.current is call and call.media_dialer:
             call.dial = self._spawn(self._connect(call))
 
-    async def hangup(self, reason: str = "ended") -> None:
+    async def hangup(self, reason: str = "ended", *, call_id: str | None = None) -> None:
         """End or decline a call and release every media resource."""
+        if call_id is not None and (self.current is None or self.current.id != call_id):
+            return
         await self._finish(reason, notify=True)
 
-    async def set_muted(self, muted: bool) -> None:
+    async def set_muted(self, muted: bool, *, call_id: str | None = None) -> None:
         """Share only the mute indicator, never local processing preferences."""
         if call := self.current:
+            if call_id is not None and call.id != call_id:
+                return
             call.local_muted = muted
             if muted:
                 while not call.packets.empty():
@@ -218,7 +228,7 @@ class VoiceService:
                 hello = {"type": "voice_connect", "id": call.id, "nonce": secrets.token_hex(32)}
                 hello["proof"] = proof(call.secret, b"hello", hello)
                 await write_frame(writer, canonical(hello))
-                reply = json.loads(await read_frame(reader, MEDIA_LIMIT))
+                reply = decode_object(await read_frame(reader, MEDIA_LIMIT))
                 signed = {key: value for key, value in reply.items() if key != "proof"}
                 if (
                     reply.get("id") != call.id
@@ -426,6 +436,7 @@ class VoiceService:
 
     async def stop(self) -> None:
         """Release call secrets, pending invites, sockets and workers on application shutdown."""
+        self._stopped = True
         await self._finish("ended", notify=False)
         tasks = list(self._tasks)
         for task in tasks:

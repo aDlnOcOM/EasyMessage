@@ -4,7 +4,6 @@ import asyncio
 import base64
 import contextlib
 import hashlib
-import json
 import logging
 import secrets
 import time
@@ -14,6 +13,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from nacl.exceptions import CryptoError
 from nacl.public import PrivateKey
 
 from easymessage.crypto import (
@@ -31,6 +31,8 @@ from easymessage.models import (
     NetworkSettings,
     PublicProfile,
     canonical,
+    decode_object,
+    safe_filename,
 )
 from easymessage.storage import Store
 from easymessage.transport import (
@@ -185,7 +187,11 @@ class Messenger:
         message = Message(
             peer, kind=kind, filename=path.name[:240], size=len(data), blob_id=blob_id
         )
-        await asyncio.to_thread(self.store.save_message, message)
+        try:
+            await asyncio.to_thread(self.store.save_message, message)
+        except Exception:
+            await asyncio.to_thread(self.store.discard_blob, blob_id)
+            raise
         self.emit("changed", peer)
 
     async def _require_peer(self, peer: str) -> Contact:
@@ -205,7 +211,7 @@ class Messenger:
     async def _inbound(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             async with asyncio.timeout(12):
-                hello = json.loads(await read_frame(reader, HANDSHAKE_LIMIT))
+                hello = decode_object(await read_frame(reader, HANDSHAKE_LIMIT))
             if hello.get("type") == "voice_connect":
                 await self.voice.accept_media(hello, reader, writer)
                 return
@@ -275,7 +281,7 @@ class Messenger:
                     },
                 )
                 await write_frame(writer, canonical(hello))
-                reply = json.loads(await read_frame(reader, HANDSHAKE_LIMIT))
+                reply = decode_object(await read_frame(reader, HANDSHAKE_LIMIT))
                 verify_handshake(reply, contact.public_key)
                 if (
                     reply.get("role") != "reply"
@@ -403,7 +409,15 @@ class Messenger:
                         "size": message.size,
                     }
                     if message.blob_id:
-                        data = await asyncio.to_thread(self.store.read_blob, message.blob_id)
+                        try:
+                            data = await asyncio.to_thread(
+                                self.store.read_blob, message.blob_id, message.content_hash
+                            )
+                        except (OSError, CryptoError, ValueError):
+                            await asyncio.to_thread(self.store.fail_attachment, message.id)
+                            self.emit("changed", link.peer)
+                            self.emit("error", "Вложение недоступно. Отправьте файл повторно.")
+                            continue
                         payload["data"] = encode_file(data)
                         payload["sha256"] = hashlib.sha256(data).hexdigest()
                     await link.send(payload)
@@ -430,36 +444,58 @@ class Messenger:
             or len(text) > MAX_TEXT_SIZE
         ):
             raise ValueError("Некорректное сообщение")
-        existing = await asyncio.to_thread(self.store.message, message_id)
-        if existing:
-            if existing.peer_id != link.peer or existing.outgoing:
-                raise ValueError("Конфликт идентификаторов сообщений")
-            await link.send({"type": "ack", "id": message_id})
-            return
         message = Message(
             link.peer, text=text, kind=kind, id=message_id, outgoing=False, status="delivered"
         )
+        data = None
         if kind in {"file", "image"}:
             encoded = payload["data"]
             if not isinstance(encoded, str) or len(encoded) > (MAX_FILE_SIZE + 2) // 3 * 4:
                 raise ValueError("Слишком большой файл")
             data = base64.b64decode(encoded, validate=True)
-            if len(data) > MAX_FILE_SIZE or len(data) != payload["size"]:
+            if (
+                type(payload.get("size")) is not int
+                or len(data) > MAX_FILE_SIZE
+                or len(data) != payload["size"]
+            ):
                 raise ValueError("Недопустимый размер файла")
-            if not secrets.compare_digest(hashlib.sha256(data).hexdigest(), payload["sha256"]):
+            digest = hashlib.sha256(data).hexdigest()
+            if not isinstance(payload.get("sha256"), str) or payload["sha256"] != digest:
                 raise ValueError("Повреждённый файл")
             name = payload["filename"]
             if not isinstance(name, str) or not 1 <= len(name) <= 240:
                 raise ValueError("Недопустимое имя файла")
             # A remote filename is display text only, never a local destination path.
-            message.filename = name.replace("\\", "/").rsplit("/", 1)[-1]
-            message.filename = (
-                "".join(c for c in message.filename if c.isprintable()) or "attachment"
-            )
+            message.filename = safe_filename(name)
             message.size = len(data)
+            message.content_hash = digest
+        elif not text.strip():
+            raise ValueError("Пустое сообщение")
+        existing = await asyncio.to_thread(self.store.message, message_id)
+        if existing:
+            if (
+                existing.peer_id != link.peer
+                or existing.outgoing
+                or any(
+                    getattr(existing, field) != getattr(message, field)
+                    for field in ("text", "kind", "filename", "size", "content_hash")
+                )
+            ):
+                raise ValueError("Конфликт идентификаторов сообщений")
+            await link.send({"type": "ack", "id": message_id})
+            return
+        if data is not None:
             message.blob_id = await asyncio.to_thread(self.store.save_blob, data)
-        if await asyncio.to_thread(self.store.receive, message):
+        try:
+            received = await asyncio.to_thread(self.store.receive, message)
+        except Exception:
+            if message.blob_id:
+                await asyncio.to_thread(self.store.discard_blob, message.blob_id)
+            raise
+        if received:
             self.emit("received", link.peer)
+        elif message.blob_id:
+            await asyncio.to_thread(self.store.discard_blob, message.blob_id)
         await link.send({"type": "ack", "id": message_id})
 
     async def stop(self) -> None:

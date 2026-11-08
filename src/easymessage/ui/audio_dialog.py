@@ -43,11 +43,7 @@ class AudioDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 26, 28, 24)
         layout.setSpacing(12)
-        layout.addWidget(label("ГОЛОСОВОЕ ПРОСТРАНСТВО", "Eyebrow"))
-        layout.addWidget(label("Пусть вас слышат лучше", "Title"))
-        layout.addWidget(
-            label("Устройства, чистота голоса и качество связи — под вашим контролем.", "Muted")
-        )
+        layout.addWidget(label("Голос и звук", "Title"))
         columns = QHBoxLayout()
         columns.setSpacing(24)
         scroll = QScrollArea()
@@ -156,11 +152,9 @@ class AudioDialog(QDialog):
         self.buffer = label("Буфер  —", "Muted")
         meters.addWidget(self.buffer)
         meters.addStretch()
-        meters.addWidget(label("ТОЛЬКО НА ВАШЕМ УСТРОЙСТВЕ", "Eyebrow"))
         meters.addWidget(
             label(
-                "Проверка локальна: без записи и передачи. "
-                "Настройки хранятся в зашифрованном профиле.",
+                "Проверка микрофона не записывается и не передаётся собеседнику.",
                 "Muted",
                 True,
             )

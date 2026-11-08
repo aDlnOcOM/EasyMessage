@@ -2,13 +2,15 @@
 
 import os
 import socket
+import sqlite3
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from nacl.signing import SigningKey
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
@@ -46,6 +48,7 @@ def window(app: QApplication, tmp_path: Path) -> Iterator[MainWindow]:
     app.processEvents()
     yield widget
     widget.close()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
 
 
@@ -124,8 +127,105 @@ def test_live_window_network_bridge_starts_and_stops(app: QApplication, tmp_path
         assert "Локальный узел" in window.status_label.text()
     finally:
         window.close()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     assert window.bridge is not None
     assert not window.bridge._worker.is_alive()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_send_clears_draft_only_after_commit(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail: bool
+) -> None:
+    identity = Identity(SigningKey.generate(), os.urandom(32))
+    store = Store(tmp_path, identity.storage_key)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    store.save_settings(NetworkSettings(bind_host="127.0.0.1", port=port))
+    contact = Contact(SigningKey.generate().verify_key.encode().hex(), "peer")
+    store.save_contact(contact)
+    widget = MainWindow(identity, store)
+    widget.contact_list.setCurrentRow(0)
+    if fail:
+
+        def fail_save(message: object) -> None:
+            raise sqlite3.OperationalError("disk full")
+
+        monkeypatch.setattr(store, "save_message", fail_save)
+    try:
+        widget.composer.setPlainText("unsaved draft")
+        widget.send_text()
+        widget.send_text()  # Repeated Enter must not create another queued record.
+        assert widget.composer.toPlainText() == "unsaved draft"
+        assert not widget.send_button.isEnabled()
+        deadline = time.monotonic() + 5
+        while widget._pending_texts and time.monotonic() < deadline:
+            QTest.qWait(20)
+        assert not widget._pending_texts
+        assert widget.composer.toPlainText() == ("unsaved draft" if fail else "")
+        assert len(store.messages()) == (0 if fail else 1)
+    finally:
+        widget.close()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_completion_preserves_newer_draft_and_another_peer(window: MainWindow) -> None:
+    window.contact_list.setCurrentRow(0)
+    first = window.peer
+    window.composer.setPlainText("edited while saving")
+    window._event("text_saved", {"peer": first, "text": "sent", "success": True})
+    assert window.composer.toPlainText() == "edited while saving"
+    window.contact_list.setCurrentRow(1)
+    window.composer.setPlainText("another peer draft")
+    window._event("text_saved", {"peer": first, "text": "edited while saving", "success": True})
+    assert window.composer.toPlainText() == "another peer draft"
+    assert first not in window.drafts
+
+
+def test_close_destroys_audio_runtime_in_the_gui_thread(app: QApplication, tmp_path: Path) -> None:
+    identity = Identity(SigningKey.generate(), os.urandom(32))
+    store = Store(tmp_path, identity.storage_key)
+    widget = MainWindow(identity, store, demo=True)
+    destroyed: list[int] = []
+    gui_thread = threading.get_ident()
+    widget.audio.destroyed.connect(lambda *_: destroyed.append(threading.get_ident()))
+    assert widget.audio.parent() is widget
+    widget.close()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert destroyed == [gui_thread]
+
+
+def test_history_update_preserves_reading_position(window: MainWindow, app: QApplication) -> None:
+    from easymessage.models import Message
+
+    window.contact_list.setCurrentRow(0)
+    assert window.peer
+    for index in range(35):
+        window.store.save_message(Message(window.peer, text=f"message {index}"))
+    window._event("changed", window.peer)
+    QTest.qWait(180)
+    scroll = window.message_scroll.verticalScrollBar()
+    assert scroll.maximum() > 0
+    scroll.setValue(80)
+    window._event("changed", window.peer)
+    QTest.qWait(180)
+    assert scroll.value() == 80
+
+
+def test_failed_live_device_change_reports_audio_fault(
+    window: MainWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    def fail_start(mode: str, *, muted: bool = False, deafened: bool = False) -> None:
+        raise ValueError("device disconnected")
+
+    monkeypatch.setattr(window.audio, "start", fail_start)
+    window.audio.mode = "call"
+    with pytest.raises(ValueError, match="disconnected"):
+        window.audio.configure(replace(window.audio.settings, input_device="missing"))
+    assert window.audio.mode == "idle"
+    assert window.toast.text() == "device disconnected"
 
 
 def test_profile_editor_cancel_and_save(

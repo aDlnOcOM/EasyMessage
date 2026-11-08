@@ -173,7 +173,12 @@ class AudioRuntime(QObject):
             muted, deafened = self.muted, self.deafened
             self.stop()
             if mode in {"call", "test"}:
-                self.start(mode, muted=muted, deafened=deafened)
+                try:
+                    self.start(mode, muted=muted, deafened=deafened)
+                except (ValueError, OSError) as exc:
+                    if mode == "call":
+                        self.fault.emit(str(exc))
+                    raise
         self.controls_changed.emit()
 
     def start(self, mode: str, *, muted: bool = False, deafened: bool = False) -> None:
@@ -408,6 +413,13 @@ class AudioRuntime(QObject):
             }
         )
         self.controls_changed.emit()
+
+    def shutdown(self) -> None:
+        """Detach application-wide callbacks before the owning window is destroyed."""
+        self.stop()
+        app = QApplication.instance()
+        if app:
+            app.removeEventFilter(self)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         """Use F8 for push-to-talk inside the application and release it on focus loss."""

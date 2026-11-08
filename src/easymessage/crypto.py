@@ -6,8 +6,9 @@ protocol is application-specific and requires an independent security review.
 
 import base64
 import hashlib
-import json
+import os
 import secrets
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
@@ -18,7 +19,7 @@ from nacl.public import Box, PrivateKey, PublicKey
 from nacl.secret import SecretBox
 from nacl.signing import SigningKey, VerifyKey
 
-from easymessage.models import canonical
+from easymessage.models import canonical, decode_object
 
 DOMAIN = b"EasyMessage/1/handshake/"
 
@@ -48,23 +49,38 @@ class Identity:
             {"seed": identity.signing_key.encode().hex(), "storage": identity.storage_key.hex()}
         )
         vault = {"version": 1, "salt": salt.hex(), "data": SecretBox(key).encrypt(payload).hex()}
-        with (folder / "identity.json").open("xb") as stream:
-            stream.write(canonical(vault))
+        # Publish only a complete vault, and never replace an existing identity.
+        handle, temporary = tempfile.mkstemp(prefix=".identity-", dir=folder)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(canonical(vault))
+                stream.flush()
+                os.fsync(stream.fileno())
+            if os.name == "nt":
+                os.rename(temporary, folder / "identity.json")
+            else:
+                os.link(temporary, folder / "identity.json")
+        finally:
+            Path(temporary).unlink(missing_ok=True)
         return identity
 
     @classmethod
     def unlock(cls, folder: Path, password: str) -> Self:
         """Unlock a profile; authentication failure never resets the identity."""
         try:
-            vault = json.loads((folder / "identity.json").read_bytes())
-            if vault["version"] != 1:
+            with (folder / "identity.json").open("rb") as stream:
+                raw = stream.read(4097)
+            if len(raw) > 4096:
+                raise ValueError("Повреждённый профиль")
+            vault = decode_object(raw)
+            if type(vault.get("version")) is not int or vault["version"] != 1:
                 raise ValueError("Неподдерживаемая версия профиля")
-            key = _password_key(password, bytes.fromhex(vault["salt"]))
-            payload = json.loads(SecretBox(key).decrypt(bytes.fromhex(vault["data"])))
+            key = _password_key(password, hex_field(vault, "salt", 16))
+            payload = decode_object(SecretBox(key).decrypt(bytes.fromhex(vault["data"])))
             return cls(
-                SigningKey(bytes.fromhex(payload["seed"])), bytes.fromhex(payload["storage"])
+                SigningKey(hex_field(payload, "seed", 32)), hex_field(payload, "storage", 32)
             )
-        except CryptoError as exc:
+        except (CryptoError, ValueError, KeyError, TypeError) as exc:
             raise ValueError("Неверный пароль или повреждённый профиль") from exc
 
 
@@ -73,9 +89,20 @@ def _password_key(password: str, salt: bytes) -> bytes:
         SecretBox.KEY_SIZE,
         password.encode(),
         salt,
-        opslimit=pwhash.argon2id.OPSLIMIT_INTERACTIVE,
-        memlimit=pwhash.argon2id.MEMLIMIT_INTERACTIVE,
+        opslimit=2,
+        memlimit=64 * 1024 * 1024,
     )
+
+
+def hex_field(data: dict[str, Any], name: str, length: int) -> bytes:
+    """Read a fixed-size hexadecimal protocol field without type coercion."""
+    value = data.get(name)
+    if not isinstance(value, str) or len(value) != length * 2:
+        raise ValueError(f"Некорректное поле {name}")
+    decoded = bytes.fromhex(value)
+    if len(decoded) != length:
+        raise ValueError(f"Некорректное поле {name}")
+    return decoded
 
 
 def sign_handshake(identity: Identity, payload: dict[str, Any]) -> dict[str, Any]:
@@ -89,16 +116,23 @@ def sign_handshake(identity: Identity, payload: dict[str, Any]) -> dict[str, Any
 
 def verify_handshake(data: dict[str, Any], expected_key: str | None = None) -> str:
     """Verify signed handshake fields, optionally requiring an already pinned key."""
-    if data.get("version") != 1:
+    if type(data.get("version")) is not int or data["version"] != 1:
         raise ValueError("Несовместимая версия протокола")
-    key = data["identity"]
+    key = hex_field(data, "identity", 32).hex()
     if expected_key is not None and key != expected_key:
         raise ValueError("Ключ собеседника отличается от закреплённого")
-    signature = bytes.fromhex(data["signature"])
+    signature = hex_field(data, "signature", 64)
     signed = {k: v for k, v in data.items() if k != "signature"}
     VerifyKey(bytes.fromhex(key)).verify(DOMAIN + canonical(signed), signature)
-    if len(bytes.fromhex(data["ephemeral"])) != 32 or len(bytes.fromhex(data["challenge"])) != 32:
-        raise ValueError("Некорректный handshake")
+    hex_field(data, "ephemeral", 32)
+    hex_field(data, "challenge", 32)
+    capabilities = data.get("capabilities", [])
+    if (
+        not isinstance(capabilities, list)
+        or len(capabilities) > 16
+        or any(not isinstance(item, str) or len(item) > 64 for item in capabilities)
+    ):
+        raise ValueError("Некорректные возможности протокола")
     return str(key)
 
 
@@ -137,8 +171,12 @@ class SessionCipher:
 
     def decrypt(self, data: bytes) -> dict[str, Any]:
         """Authenticate a frame and reject replay or out-of-order delivery."""
-        payload = json.loads(self._receive.decrypt(data))
-        if payload["sequence"] != self._received or not isinstance(payload["data"], dict):
+        payload = decode_object(self._receive.decrypt(data))
+        if (
+            type(payload.get("sequence")) is not int
+            or payload["sequence"] != self._received
+            or not isinstance(payload.get("data"), dict)
+        ):
             raise ValueError("Нарушена последовательность зашифрованных пакетов")
         self._received += 1
         return dict(payload["data"])

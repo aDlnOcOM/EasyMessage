@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import math
 import re
 import struct
 import time
@@ -168,7 +169,53 @@ class LocalProfile:
 
 def canonical(value: Any) -> bytes:
     """Serialize a protocol object deterministically."""
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
+
+
+def decode_object(data: bytes | str) -> dict[str, Any]:
+    """Decode a JSON object without ambiguous keys or non-finite numbers."""
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("Повторяющееся поле JSON")
+            result[key] = value
+        return result
+
+    def invalid_constant(value: str) -> Any:
+        raise ValueError(f"Недопустимое значение JSON: {value}")
+
+    def finite_float(value: str) -> float:
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError("Недопустимое число JSON")
+        return result
+
+    try:
+        result = json.loads(
+            data, object_pairs_hook=pairs, parse_constant=invalid_constant, parse_float=finite_float
+        )
+        if not isinstance(result, dict):
+            raise ValueError("Ожидается объект JSON")
+        return result
+    except (UnicodeError, RecursionError) as exc:
+        raise ValueError("Повреждённый JSON") from exc
+
+
+def safe_filename(name: str) -> str:
+    """Turn an untrusted attachment name into a Windows-safe suggested basename."""
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(c for c in name if c.isprintable() and c not in '<>:"/\\|?*')
+    name = name[:240].strip().rstrip(". ") or "attachment"
+    stem = name.split(".", 1)[0].rstrip(" ").upper()
+    if stem in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} or re.fullmatch(
+        r"(?:COM|LPT)[1-9¹²³]", stem
+    ):
+        name = "_" + name
+    return name[:240]
 
 
 def fingerprint(public_key: str) -> str:
@@ -255,17 +302,17 @@ class Contact:
             raise ValueError("Вставьте карточку, начинающуюся с easymessage:")
         raw = text.strip().split(":", 1)[1]
         try:
-            data = json.loads(
+            data = decode_object(
                 base64.b64decode(raw + "=" * (-len(raw) % 4), altchars=b"-_", validate=True)
             )
             if not isinstance(data, dict):
                 raise ValueError("Карточка должна содержать объект")
-            if data.get("version") != 1:
+            if type(data.get("version")) is not int or data["version"] != 1:
                 raise ValueError("Неподдерживаемая версия карточки")
             data["verified"] = False
             data.pop("profile", None)
             return cls.from_dict(data)
-        except (TypeError, KeyError, UnicodeError, json.JSONDecodeError) as exc:
+        except (TypeError, KeyError, AttributeError, UnicodeError) as exc:
             raise ValueError("Карточка повреждена") from exc
 
 
@@ -279,6 +326,7 @@ class Message:
     filename: str = ""
     size: int = 0
     blob_id: str = ""
+    content_hash: str = ""
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     created: float = field(default_factory=time.time)
     outgoing: bool = True

@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from nacl.exceptions import CryptoError
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import (
     QCloseEvent,
@@ -83,7 +84,7 @@ class Composer(QTextEdit):
         self.send = send
         self.setObjectName("Input")
         self.setAcceptRichText(False)
-        self.setPlaceholderText("Сообщение, которое останется между вами…")
+        self.setPlaceholderText("Сообщение")
         self.setFixedHeight(58)
         self.setTabChangesFocus(True)
         self.setAccessibleName("Текст сообщения")
@@ -135,18 +136,25 @@ class MainWindow(QMainWindow):
         self.store = store
         self.local_profile = store.profile()
         self.demo = demo
+        self._closing = False
+        self._pending_texts: set[str] = set()
+        self._rendered_peer: str | None = None
+        self._rendered_query = ""
+        self._render_generation = 0
         self.peer: str | None = None
         self.contacts: dict[str, Contact] = {}
         self.states: dict[str, dict[str, Any]] = {}
         self.call_data: dict[str, Any] | None = None
         self.audio = AudioRuntime(store.audio_settings())
+        self.audio.setParent(self)
         self._last_mute: bool | None = None
         self.audio.fault.connect(self._audio_fault)
         self.audio.controls_changed.connect(self._audio_controls)
         self.drafts: dict[str, str] = {}
         self.unread: dict[str, int] = {}
         self.bridge: Bridge | None = None
-        self.setWindowTitle("EasyMessage · личное остаётся личным")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle("EasyMessage")
         self.setMinimumSize(1100, 720)
         self.resize(1440, 900)
         self.setWindowIcon(icon("chat", "#b4df93", 32))
@@ -167,6 +175,7 @@ class MainWindow(QMainWindow):
             self.status_label.setStyleSheet("color: #d3c99b; font-size: 11px;")
         else:
             self.bridge = Bridge(identity, store)
+            self.bridge.setParent(self)
             self.bridge.domain_event.connect(self._event)
             self.audio.receive = self.bridge.take_voice_packets
             self.audio.packet.connect(self.bridge.send_voice_packet)
@@ -245,8 +254,7 @@ class MainWindow(QMainWindow):
         top.setContentsMargins(22, 25, 20, 16)
         top.setSpacing(10)
         top.addWidget(label("EasyMessage", "Title"))
-        top.addWidget(label("ВАШИ РАЗГОВОРЫ. ВАШИ ПРАВИЛА.", "Eyebrow"))
-        top.addSpacing(16)
+        top.addSpacing(8)
         row = QHBoxLayout()
         title = label("Сообщения")
         title.setStyleSheet("font-size: 16px; font-weight: 600;")
@@ -265,7 +273,7 @@ class MainWindow(QMainWindow):
         self.contact_list.setSpacing(3)
         self.contact_list.currentItemChanged.connect(self._select_contact)
         layout.addWidget(self.contact_list, 1)
-        self.no_contacts = label("Пока никого нет.\nДобавьте первого собеседника.", "Muted", True)
+        self.no_contacts = label("Нет собеседников", "Muted", True)
         self.no_contacts.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.no_contacts.setContentsMargins(22, 20, 22, 20)
         layout.addWidget(self.no_contacts)
@@ -282,7 +290,7 @@ class MainWindow(QMainWindow):
         self.status_label = label("Запускаем локальный узел…", "Muted", True)
         self.status_label.setStyleSheet("font-size: 11px; color: #8d9e90;")
         foot.addWidget(self.status_label)
-        foot.addWidget(label(f"v{__version__}  ·  На вашем устройстве", "Eyebrow"))
+        foot.addWidget(label(f"v{__version__}", "Eyebrow"))
         layout.addWidget(bottom)
         return frame
 
@@ -300,9 +308,9 @@ class MainWindow(QMainWindow):
         head.addWidget(self.header_avatar)
         titles = QVBoxLayout()
         titles.setSpacing(4)
-        self.chat_name = label("Ваше пространство")
+        self.chat_name = label("Сообщения")
         self.chat_name.setStyleSheet("font-size: 16px; font-weight: 600;")
-        self.chat_status = label("Без аккаунтов. Без посредников.", "Muted")
+        self.chat_status = label("Выберите собеседника", "Muted")
         self.chat_status.setStyleSheet("font-size: 11px; color: #8da58f;")
         titles.addWidget(self.chat_name)
         titles.addWidget(self.chat_status)
@@ -338,6 +346,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.message_search)
         self.toast = label("", "Toast", True)
         self.toast.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self.toast.hide)
         layout.addWidget(self.toast)
         self.stack = QStackedWidget()
         self.stack.addWidget(self._welcome())
@@ -369,9 +380,8 @@ class MainWindow(QMainWindow):
         row.addWidget(self.send_button)
         compose.addWidget(self.composer_frame)
         hints = QHBoxLayout()
-        hints.addWidget(label("  Сквозное шифрование для каждого сообщения", "Muted"))
         hints.addStretch()
-        hint = label("Enter — отправить", "Muted")
+        hint = label("Enter — отправить · Shift+Enter — новая строка", "Muted")
         hint.setStyleSheet("font-size: 10px; color: #7b9080;")
         hints.addWidget(hint)
         compose.addLayout(hints)
@@ -386,22 +396,18 @@ class MainWindow(QMainWindow):
         layout.setSpacing(16)
         layout.addStretch(2)
         layout.addWidget(PrivacyArt(), 0, Qt.AlignmentFlag.AlignHCenter)
-        layout.addWidget(
-            label("ПРОСТО ВЫ И ВАШ СОБЕСЕДНИК", "Eyebrow"), 0, Qt.AlignmentFlag.AlignHCenter
-        )
-        hero = label("Личное остаётся\nличным.", "Hero")
+        hero = label("Новый диалог", "Hero")
         hero.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(hero)
         subtitle = label(
-            "Прямое соединение. Сквозное шифрование.\n"
-            "Ни аккаунтов, ни чужих серверов с вашей историей.",
+            "Добавьте карточку собеседника, чтобы начать переписку.",
             "Muted",
             True,
         )
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(subtitle)
         layout.addSpacing(8)
-        add = QPushButton("Начать разговор  →")
+        add = QPushButton("Добавить собеседника")
         add.setObjectName("Primary")
         add.clicked.connect(self.add_contact)
         layout.addWidget(add, 0, Qt.AlignmentFlag.AlignHCenter)
@@ -454,12 +460,14 @@ class MainWindow(QMainWindow):
         secure = QVBoxLayout(card)
         secure.setContentsMargins(16, 17, 16, 17)
         secure.setSpacing(12)
-        lock = label("◈  Сквозное шифрование", "Green")
-        lock.setStyleSheet("font-weight: 600; color: #b6d99d;")
-        secure.addWidget(lock)
-        secure.addWidget(
-            label("Текст, изображения и файлы доступны только участникам разговора.", "Muted", True)
-        )
+        security_title = QHBoxLayout()
+        lock = QLabel()
+        lock.setPixmap(icon("lock", "#b6d99d", 16).pixmap(16, 16))
+        security_title.addWidget(lock)
+        security_label = label("Сквозное шифрование", "Green")
+        security_label.setStyleSheet("font-weight: 600; color: #b6d99d;")
+        security_title.addWidget(security_label, 1)
+        secure.addLayout(security_title)
         self.details_layout.addWidget(card)
         if contact:
             self.details_layout.addWidget(label("КЛЮЧ СОБЕСЕДНИКА", "Eyebrow"))
@@ -494,7 +502,7 @@ class MainWindow(QMainWindow):
             for title, text in [
                 (
                     "01  /  ДОБАВЬТЕ СОБЕСЕДНИКА",
-                    "Обменяйтесь личными карточками без поиска по общей базе.",
+                    "Обменяйтесь карточками через доверенный канал.",
                 ),
                 ("02  /  ПРОВЕРЬТЕ КЛЮЧИ", "Сравните отпечатки по доверенному каналу."),
                 (
@@ -505,10 +513,6 @@ class MainWindow(QMainWindow):
                 self.details_layout.addWidget(label(title, "Eyebrow"))
                 self.details_layout.addWidget(label(text, "Muted", True))
         self.details_layout.addStretch()
-        self.details_layout.addWidget(label("ХРАНИТСЯ ТОЛЬКО У ВАС", "Eyebrow"))
-        self.details_layout.addWidget(
-            label("Локальная история и вложения защищены вашим паролем.", "Muted", True)
-        )
 
     def _refresh_contacts(self) -> None:
         self.contacts = {c.id: c for c in self.store.contacts()}
@@ -635,18 +639,25 @@ class MainWindow(QMainWindow):
     def _render_messages(self) -> None:
         if not self.peer:
             return
+        scroll = self.message_scroll.verticalScrollBar()
+        position = scroll.value()
+        query = self.message_search.text().strip().casefold()
+        follow = (
+            self._rendered_peer != self.peer
+            or self._rendered_query != query
+            or scroll.maximum() - position <= 40
+        )
+        self._rendered_peer, self._rendered_query = self.peer, query
+        self._render_generation += 1
+        generation = self._render_generation
         clear_layout(self.message_layout)
         messages = self.store.messages(self.peer)
-        query = self.message_search.text().strip().casefold()
         if query:
             messages = [m for m in messages if query in (m.text + " " + m.filename).casefold()]
         if not messages:
             self.message_layout.addStretch()
             empty = label(
-                "Ничего не найдено"
-                if query
-                else "Это начало вашего разговора.\n"
-                "Напишите первое сообщение — оно будет зашифровано.",
+                "Ничего не найдено" if query else "Нет сообщений",
                 "Muted",
                 True,
             )
@@ -674,12 +685,12 @@ class MainWindow(QMainWindow):
                 row_layout.addStretch(1)
             self.message_layout.addWidget(row)
         self.message_layout.addStretch(1)
-        QTimer.singleShot(
-            100,
-            lambda: self.message_scroll.verticalScrollBar().setValue(
-                self.message_scroll.verticalScrollBar().maximum()
-            ),
-        )
+
+        def restore_scroll() -> None:
+            if not self._closing and self._render_generation == generation:
+                scroll.setValue(scroll.maximum() if follow else position)
+
+        QTimer.singleShot(100, restore_scroll)
 
     def _bubble(self, message: Message) -> QFrame:
         frame = QFrame()
@@ -703,7 +714,7 @@ class MainWindow(QMainWindow):
             if message.kind == "image":
                 try:
                     pixmap = QPixmap()
-                    pixmap.loadFromData(self.store.read_blob(message.blob_id))
+                    pixmap.loadFromData(self.store.read_blob(message.blob_id, message.content_hash))
                     if not pixmap.isNull():
                         preview = QLabel()
                         preview.setPixmap(
@@ -716,7 +727,7 @@ class MainWindow(QMainWindow):
                         )
                         preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
                         layout.addWidget(preview)
-                except (ValueError, OSError):
+                except (ValueError, OSError, CryptoError):
                     pass
             download = QPushButton(message.filename)
             download.setToolTip("Сохранить файл…")
@@ -727,14 +738,26 @@ class MainWindow(QMainWindow):
             layout.addWidget(label(f"{message.size / 1024:.1f} КБ  ·  Сохранить ↓", "Muted"))
         footer = datetime.fromtimestamp(message.created).strftime("%H:%M")
         if message.outgoing:
-            footer += "  ·  Доставлено" if message.status == "delivered" else "  ·  В очереди"
+            footer += "  ·  " + {"delivered": "Доставлено", "failed": "Ошибка отправки"}.get(
+                message.status, "В очереди"
+            )
         meta = label(footer, "Muted")
         meta.setStyleSheet("font-size: 10px; color: #a1b59e;")
         layout.addWidget(meta, 0, Qt.AlignmentFlag.AlignRight)
         return frame
 
     def _event(self, kind: str, data: Any) -> None:
-        if kind == "call":
+        if self._closing:
+            return
+        if kind == "text_saved":
+            self._pending_texts.discard(data["peer"])
+            if data["success"]:
+                if self.peer == data["peer"] and self.composer.toPlainText() == data["text"]:
+                    self.composer.clear()
+                if self.drafts.get(data["peer"]) == data["text"]:
+                    self.drafts.pop(data["peer"], None)
+            self._composer_changed()
+        elif kind == "call":
             name = (
                 self.contacts[data["peer"]].name if data["peer"] in self.contacts else "Собеседник"
             )
@@ -801,7 +824,7 @@ class MainWindow(QMainWindow):
         self.toast.style().unpolish(self.toast)
         self.toast.style().polish(self.toast)
         self.toast.show()
-        QTimer.singleShot(9000, self.toast.hide)
+        self._toast_timer.start(9000)
 
     def add_contact(self) -> None:
         """Import or refresh a contact, preserving verification only for the same key."""
@@ -864,7 +887,7 @@ class MainWindow(QMainWindow):
         self.apply_appearance()
         self._refresh_contacts()
         self._render_messages()
-        self.notify("Профиль сохранён. Оформление уже применено на этом устройстве.")
+        self.notify("Профиль сохранён")
 
     def apply_appearance(self) -> None:
         """Apply local preferences and the current avatar without restarting the service."""
@@ -921,21 +944,25 @@ class MainWindow(QMainWindow):
             return
         try:
             self.audio.check_devices()
-            self.bridge.submit(self.bridge.engine.voice.accept())
+            self.bridge.submit(self.bridge.engine.voice.accept(self.call_data["id"]))
         except (ValueError, OSError) as exc:
             self.notify(str(exc), error=True)
-            self.bridge.submit(self.bridge.engine.voice.hangup("audio_unavailable"))
+            self.bridge.submit(
+                self.bridge.engine.voice.hangup("audio_unavailable", call_id=self.call_data["id"])
+            )
 
     def hangup_call(self) -> None:
         """Release capture immediately, without waiting for a network acknowledgement."""
         self.audio.stop()
-        if self.bridge:
+        if self.bridge and self.call_data:
             reason = (
                 "declined"
                 if self.call_data and self.call_data.get("state") == "incoming"
                 else "ended"
             )
-            self.bridge.submit(self.bridge.engine.voice.hangup(reason))
+            self.bridge.submit(
+                self.bridge.engine.voice.hangup(reason, call_id=self.call_data["id"])
+            )
 
     def toggle_microphone(self) -> None:
         """Hard-mute the microphone only during a live call."""
@@ -951,13 +978,17 @@ class MainWindow(QMainWindow):
             )
             if muted != self._last_mute:
                 self._last_mute = muted
-                self.bridge.submit(self.bridge.engine.voice.set_muted(muted))
+                self.bridge.submit(
+                    self.bridge.engine.voice.set_muted(muted, call_id=self.call_data["id"])
+                )
 
     def _audio_fault(self, message: str) -> None:
         self.audio.stop()
         self.notify(message, error=True)
         if self.bridge and self.call_data:
-            self.bridge.submit(self.bridge.engine.voice.hangup("audio_unavailable"))
+            self.bridge.submit(
+                self.bridge.engine.voice.hangup("audio_unavailable", call_id=self.call_data["id"])
+            )
 
     def audio_settings(self) -> None:
         """Open local audio controls without starting capture merely by opening the dialog."""
@@ -972,24 +1003,36 @@ class MainWindow(QMainWindow):
 
     def _composer_changed(self) -> None:
         length = len(self.composer.toPlainText().strip())
-        self.send_button.setEnabled(bool(self.peer and 0 < length <= MAX_TEXT_SIZE))
+        self.send_button.setEnabled(
+            bool(self.peer and self.peer not in self._pending_texts and 0 < length <= MAX_TEXT_SIZE)
+        )
 
     def send_text(self) -> None:
         """Hand text to the durable outbox; offline status never disables writing."""
-        text = self.composer.toPlainText().strip()
-        if not self.peer or not text:
+        original = self.composer.toPlainText()
+        text = original.strip()
+        if not self.peer or not text or self.peer in self._pending_texts:
             return
         if len(text) > MAX_TEXT_SIZE:
             self.notify(f"Максимум {MAX_TEXT_SIZE} символов в одном сообщении.", error=True)
             return
         if self.bridge:
-            self.bridge.submit(self.bridge.engine.queue_text(self.peer, text))
+            self._pending_texts.add(self.peer)
+            self._composer_changed()
+            self.bridge.submit(
+                self.bridge.engine.queue_text(self.peer, text),
+                completion=("text_saved", {"peer": self.peer, "text": original}),
+            )
         else:
-            self.store.save_message(Message(self.peer, text=text))
+            try:
+                self.store.save_message(Message(self.peer, text=text))
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                self.notify(f"Не удалось сохранить сообщение: {exc}", error=True)
+                return
             self._event("changed", self.peer)
             self.notify("Демонстрация: сообщение сохранено локально; сеть отключена.")
-        self.composer.clear()
-        self.drafts.pop(self.peer, None)
+            self.composer.clear()
+            self.drafts.pop(self.peer, None)
 
     def attach_file(self) -> None:
         """Choose an attachment; it is never executed or opened automatically."""
@@ -1009,9 +1052,9 @@ class MainWindow(QMainWindow):
         )
         if path:
             try:
-                Path(path).write_bytes(self.store.read_blob(message.blob_id))
+                Path(path).write_bytes(self.store.read_blob(message.blob_id, message.content_hash))
                 self.notify("Файл сохранён в выбранную папку.")
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, CryptoError) as exc:
                 self.notify(f"Не удалось сохранить файл: {exc}", error=True)
 
     def _focus_search(self) -> None:
@@ -1033,8 +1076,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Flush networking and history before closing the unlocked profile."""
-        self.audio.stop()
-        if self.bridge:
-            self.bridge.stop()
+        self._closing = True
+        self._toast_timer.stop()
+        self.audio.shutdown()
+        if self.bridge and not self.bridge.stop():
+            event.ignore()
+            QTimer.singleShot(500, self.close)
+            return
         self.store.close()
         event.accept()

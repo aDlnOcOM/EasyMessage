@@ -126,6 +126,25 @@ async def test_queue_survives_process_restart_and_missing_ack(peers: tuple[Any, 
         await replacement.stop()
 
 
+async def test_damaged_attachment_does_not_block_text(
+    peers: tuple[Any, Any], tmp_path: Path
+) -> None:
+    (_, astore, alice), (bi, bstore, bob) = peers
+    path = tmp_path / "file.txt"
+    path.write_bytes(b"attachment")
+    await alice.queue_file(bi.public_key, path)
+    attachment = astore.messages()[0]
+    (astore.blobs / attachment.blob_id).write_bytes(b"damaged ciphertext")
+    await alice.queue_text(bi.public_key, "text after damaged file")
+    await alice.start()
+    await bob.start()
+    await until(lambda: len(bstore.messages()) == 1 and not astore.pending(bi.public_key))
+    assert bstore.messages()[0].text == "text after damaged file"
+    stored = astore.message(attachment.id)
+    assert stored and stored.status == "failed"
+    assert bi.public_key in alice.links
+
+
 async def test_wrong_pinned_key_never_delivers(peers: tuple[Any, Any]) -> None:
     (_, astore, alice), (_, bstore, bob) = peers
     wrong = SigningKey.generate().verify_key.encode().hex()
