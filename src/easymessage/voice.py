@@ -301,6 +301,8 @@ class VoiceService:
         writer: asyncio.StreamWriter,
         cipher: SessionCipher,
     ) -> None:
+        if self.current is not call or call.state != "connecting":
+            return  # A late handshake must never reactivate capture after hangup.
         lock = asyncio.Lock()
 
         async def send(payload: dict[str, Any]) -> None:
@@ -319,6 +321,8 @@ class VoiceService:
                 payload = cipher.decrypt(
                     await asyncio.wait_for(read_frame(reader, MEDIA_LIMIT), 10)
                 )
+                if self.current is not call:
+                    break
                 kind = payload.get("type")
                 if kind == "audio":
                     encoded, stamp = payload["data"], payload["timestamp"]

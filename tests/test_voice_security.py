@@ -101,3 +101,19 @@ async def test_cancelling_call_during_busy_control_channel_never_sends_late_invi
     assert "call_invite" not in sent
     assert service.current is None
     await service.stop()
+
+
+async def test_late_media_handshake_cannot_reactivate_ended_call() -> None:
+    async def send(peer: str, data: dict[str, Any]) -> None:
+        return None
+
+    async def connect(peer: str) -> Any:
+        raise AssertionError("Unexpected dial")
+
+    events: list[str] = []
+    service = VoiceService(send, connect, lambda kind, _: events.append(kind))
+    ended = Call("peer", str(uuid.uuid4()), os.urandom(32), True, "connecting")
+    cipher = media_cipher(ended.secret, {"nonce": "old"}, {"nonce": "old"}, initiator=False)
+    await service._media(ended, asyncio.StreamReader(), Mock(spec=asyncio.StreamWriter), cipher)
+    assert not events
+    assert service.current is None

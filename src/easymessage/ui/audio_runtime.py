@@ -288,7 +288,8 @@ class AudioRuntime(QObject):
                 for packet in self.receive():
                     self._decoded.extend(self.codec.decode(packet))
                     while len(self._decoded) >= FRAME_BYTES:
-                        self.playout.put(bytes(self._decoded[:FRAME_BYTES]))
+                        if not self.deafened:
+                            self.playout.put(bytes(self._decoded[:FRAME_BYTES]))
                         del self._decoded[:FRAME_BYTES]
             pcm = self.playout.take()
             samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768
@@ -334,6 +335,8 @@ class AudioRuntime(QObject):
     def set_deafened(self, value: bool) -> None:
         """Disable playback and capture together, restoring the user's mute choice afterward."""
         self.deafened = value
+        self.playout = PlayoutBuffer(self.settings.jitter_ms)
+        self._decoded.clear()
         self.set_muted(self.muted)
         if self.sink:
             self.sink.setVolume(0 if value else self.settings.output_volume / 100)
