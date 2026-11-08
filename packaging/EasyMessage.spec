@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import sys
+from importlib.metadata import distribution
 
 project_root = Path(SPECPATH).parent
 # Keep unrelated native toolchains out of DLL discovery (for example Poppler's
@@ -15,7 +16,7 @@ os.environ["PATH"] = os.pathsep.join(str(path) for path in (
 analysis = Analysis(
     [str(project_root / "main.py")],
     pathex=[str(project_root / "src")],
-    binaries=[],
+    binaries=[(str(next(Path(str(distribution("av").locate_file("av.libs"))).glob("libopus*.dll"))), "native")],
     datas=[],
     hiddenimports=["_cffi_backend"],
     hookspath=[],
@@ -26,6 +27,7 @@ analysis = Analysis(
         "PySide6.QtWebEngineQuick", "PySide6.QtQml", "PySide6.QtQuick",
         "PySide6.QtQuickWidgets", "PySide6.QtPdf", "PySide6.QtPdfWidgets",
         "PySide6.QtTest", "tkinter", "unittest", "pytest", "mypy", "ruff",
+        "av",
     ],
     noarchive=False,
     optimize=1,

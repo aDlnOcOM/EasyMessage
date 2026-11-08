@@ -43,9 +43,18 @@ def main() -> None:
     # Preserve the original package-provided license texts; do not substitute a summary.
     license_folder = folder / "third-party-licenses"
     license_folder.mkdir(exist_ok=True)
-    shutil.copytree(ROOT / "packaging/licenses", license_folder / "Qt", dirs_exist_ok=True)
+    shutil.copytree(ROOT / "packaging/licenses", license_folder / "upstream", dirs_exist_ok=True)
     site_packages = Path(sys.prefix) / "Lib" / "site-packages"
-    for pattern in ("pyside6*", "shiboken6*", "pynacl*", "cffi*", "pycparser*", "pyinstaller*"):
+    for pattern in (
+        "pyside6*",
+        "shiboken6*",
+        "pynacl*",
+        "cffi*",
+        "pycparser*",
+        "pyinstaller*",
+        "numpy*",
+        "av*",
+    ):
         for info in site_packages.glob(pattern + ".dist-info"):
             if (info / "licenses").is_dir():
                 shutil.copytree(info / "licenses", license_folder / info.name, dirs_exist_ok=True)

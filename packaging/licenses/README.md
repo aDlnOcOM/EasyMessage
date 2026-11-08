@@ -7,7 +7,7 @@ Original, unmodified texts downloaded from the official Qt repository:
 - https://github.com/qt/qtbase/blob/dev/LICENSES/GPL-2.0-only.txt
 - https://github.com/qt/qtbase/blob/dev/LICENSES/Qt-GPL-exception-1.0.txt
 
-Qt and PySide6 modules used by this build: Core, Gui, Widgets, Network (runtime dependency), Svg, and the relevant platform/image-format plugins. The application does not bundle Qt WebEngine, Qt Quick, Qt QML or Qt PDF.
+Qt and PySide6 modules used by this build: Core, Gui, Widgets, Network (runtime dependency), Svg, Multimedia/MultimediaWidgets (audio devices and standard plugins), and the relevant platform/image-format plugins. The application does not bundle Qt WebEngine, Qt Quick, Qt QML or Qt PDF.
 
 Corresponding upstream sources for the bundled 6.12.0 libraries:
 
@@ -16,6 +16,11 @@ Corresponding upstream sources for the bundled 6.12.0 libraries:
 - https://code.qt.io/cgit/qt/qtbase.git/?h=v6.12.0
 - https://code.qt.io/cgit/qt/qtsvg.git/?h=v6.12.0
 - https://code.qt.io/cgit/qt/qtimageformats.git/?h=v6.12.0
+- https://code.qt.io/cgit/qt/qtmultimedia.git/?h=v6.12.0
+
+The standalone libopus DLL is copied from the locked PyAV wheel. Its license is preserved in OPUS-COPYING.txt; source: https://downloads.xiph.org/releases/opus/.
+
+Qt's standard FFmpeg backend libraries are covered by the included upstream FFmpeg license notices; source and configuration context: https://ffmpeg.org/download.html and the Qt Multimedia source linked above. The separate PyAV/FFmpeg runtime is not included.
 
 Qt third-party attribution notices: https://doc.qt.io/qt-6/licenses-used-in-qt.html
 

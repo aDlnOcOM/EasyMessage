@@ -7,12 +7,21 @@ $previousPlatform = $env:QT_QPA_PLATFORM
 $env:QT_QPA_PLATFORM = 'offscreen'
 
 try {
-    foreach ($state in @('conversation', 'welcome', 'profile', 'appearance')) {
+    $codec = Start-Process -FilePath $executable -ArgumentList '--audio-self-test' `
+        -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $projectRoot 'dist\frozen-codec-stderr.log')
+    $null = $codec.Handle
+    if (-not $codec.WaitForExit(20000)) { $codec.Kill(); throw 'Frozen Opus/DSP test timed out' }
+    $codec.Refresh()
+    if ($codec.ExitCode -ne 0) { throw 'Frozen Opus/DSP test failed' }
+    Write-Host 'Frozen Opus/DSP test: passed'
+    foreach ($state in @('conversation', 'welcome', 'profile', 'appearance', 'audio', 'call')) {
         $screenshot = Join-Path $projectRoot "dist\frozen-$state.png"
         $errorLog = Join-Path $projectRoot "dist\frozen-$state-stderr.log"
         $arguments = @('--demo', '--screenshot', "`"$screenshot`"")
         if ($state -eq 'welcome') { $arguments += '--empty' }
         if ($state -eq 'profile' -or $state -eq 'appearance') { $arguments += @('--preview-profile', $state) }
+        if ($state -eq 'audio') { $arguments += '--preview-audio' }
+        if ($state -eq 'call') { $arguments += '--preview-call' }
         $started = Get-Date
         $process = Start-Process -FilePath $executable -ArgumentList $arguments `
             -WindowStyle Hidden -PassThru -RedirectStandardError $errorLog
