@@ -213,6 +213,20 @@ async def test_tor_fallback_through_socks_without_local_onion_dns(
         assert avatar_data.encode() not in captured
         assert bstore.contacts()[0].profile is not None
         assert bstore.contacts()[0].profile.about == "hidden-profile-at-proxy"
+        await alice.voice.invite(bi.public_key)
+        await until(lambda: bob.voice.current is not None)
+        await bob.voice.accept()
+        await until(
+            lambda: (
+                alice.voice.current is not None
+                and bob.voice.current is not None
+                and alice.voice.current.state == bob.voice.current.state == "active"
+            )
+        )
+        assert requested == [onion, onion]  # The voice stream also goes through SOCKS5.
+        assert alice.voice.current.secret.hex().encode() not in captured
+        await alice.voice.hangup()
+        await until(lambda: bob.voice.current is None)
     finally:
         await alice.stop()
         await bob.stop()
@@ -291,3 +305,110 @@ async def test_legacy_peer_without_profile_capability(
     await until(lambda: len(bstore.messages()) == 1 and not astore.pending(bi.public_key))
     assert not alice.links[bi.public_key].supports_profile
     assert bstore.contacts()[0].profile is None
+    with pytest.raises(ValueError, match="обновите"):
+        await alice.voice.invite(bi.public_key)
+
+
+async def test_consented_e2ee_voice_and_chat_run_independently(peers: tuple[Any, Any]) -> None:
+    import numpy as np
+
+    from easymessage.audio import RATE, SAMPLES, OpusCodec
+
+    (_, astore, alice), (bi, bstore, bob) = peers
+    aevents: list[tuple[str, Any]] = []
+    bevents: list[tuple[str, Any]] = []
+    alice.voice.emit = lambda kind, value: aevents.append((kind, value))
+    bob.voice.emit = lambda kind, value: bevents.append((kind, value))
+    await alice.start()
+    await bob.start()
+    await until(lambda: bi.public_key in alice.links)
+    chat_link = alice.links[bi.public_key]
+    await alice.voice.invite(bi.public_key)
+    await until(lambda: bob.voice.current is not None)
+    assert bob.voice.current.state == "incoming"
+    assert bob.voice.current.writer is None
+    alice.voice.queue_packet(b"must not send before consent")
+    assert not any(kind == "voice_packet" for kind, _ in bevents)
+    await bob.voice.accept()
+    await until(
+        lambda: (
+            alice.voice.current is not None
+            and bob.voice.current is not None
+            and alice.voice.current.state == bob.voice.current.state == "active"
+        )
+    )
+    codec = OpusCodec()
+    pcm = (
+        (0.15 * np.sin(2 * np.pi * 440 * np.arange(SAMPLES) / RATE) * 32767).astype("<i2").tobytes()
+    )
+    packet = codec.encode(pcm)[0]
+    alice.voice.queue_packet(packet)
+    bob.voice.queue_packet(packet)
+    await until(
+        lambda: (
+            any(kind == "voice_packet" for kind, _ in aevents)
+            and any(kind == "voice_packet" for kind, _ in bevents)
+        )
+    )
+    received = next(value for kind, value in bevents if kind == "voice_packet")
+    assert len(OpusCodec().decode(received)) == len(pcm)
+    assert alice.links[bi.public_key] is chat_link
+    await alice.queue_text(bi.public_key, "chat remains available during voice")
+    await until(lambda: len(bstore.messages()) == 1 and not astore.pending(bi.public_key))
+    await alice.voice.set_muted(True)
+    await until(lambda: bob.voice.current.remote_muted)
+    call_id = alice.voice.current.id
+    await alice.voice.receive_signal("different-peer", {"type": "call_end", "id": call_id})
+    assert alice.voice.current is not None
+    await alice.voice.hangup()
+    await until(lambda: bob.voice.current is None)
+    assert alice.voice.current is None
+    assert len(bstore.messages()) == 1  # Voice is never recorded into history.
+
+
+async def test_reject_and_disconnect_release_voice(peers: tuple[Any, Any]) -> None:
+    (_, _, alice), (bi, _, bob) = peers
+    await alice.start()
+    await bob.start()
+    await until(lambda: bi.public_key in alice.links)
+    await alice.voice.invite(bi.public_key)
+    await until(lambda: bob.voice.current is not None)
+    await bob.voice.hangup("declined")
+    await until(lambda: alice.voice.current is None)
+    await alice.voice.invite(bi.public_key)
+    await until(lambda: bob.voice.current is not None)
+    await bob.voice.accept()
+    await until(lambda: alice.voice.current is not None and alice.voice.current.state == "active")
+    await close_stream(alice.links[bi.public_key].writer)
+    await until(lambda: alice.voice.current is None and bob.voice.current is None)
+
+
+async def test_voice_reuses_reachable_direction_with_only_one_public_listener(
+    peers: tuple[Any, Any],
+) -> None:
+    (ai, astore, alice), (bi, bstore, bob) = peers
+    await alice.start()
+    await bob.start()
+    await until(lambda: bi.public_key in alice.links and ai.public_key in bob.links)
+    await asyncio.sleep(0.1)
+    if alice.links[bi.public_key].initiator:
+        caller, caller_store, target, target_key = bob, bstore, alice, ai.public_key
+    else:
+        caller, caller_store, target, target_key = alice, astore, bob, bi.public_key
+    contact = caller_store.contacts()[0]
+    contact.direct = contact.tor = None  # This side cannot dial the other side at all.
+    caller_store.save_contact(contact)
+    await caller.voice.invite(target_key)
+    await until(lambda: target.voice.current is not None)
+    await target.voice.accept()
+    await until(
+        lambda: (
+            caller.voice.current is not None
+            and target.voice.current is not None
+            and caller.voice.current.state == target.voice.current.state == "active"
+        )
+    )
+    assert not caller.voice.current.media_dialer
+    assert target.voice.current.media_dialer
+    await caller.voice.hangup()
+    await until(lambda: target.voice.current is None)

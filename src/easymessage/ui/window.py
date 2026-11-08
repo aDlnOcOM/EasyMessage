@@ -40,7 +40,10 @@ from easymessage import __version__
 from easymessage.crypto import Identity
 from easymessage.models import MAX_TEXT_SIZE, Contact, LocalProfile, Message, fingerprint
 from easymessage.storage import Store
+from easymessage.ui.audio_dialog import AudioDialog
+from easymessage.ui.audio_runtime import AudioRuntime
 from easymessage.ui.bridge import Bridge
+from easymessage.ui.call_bar import CallBar
 from easymessage.ui.dialogs import ContactDialog, SettingsDialog, VerifyDialog, label
 from easymessage.ui.profile_editor import ProfileEditor
 from easymessage.ui.profile_widgets import AvatarLabel, ProfileCard, avatar_pixmap
@@ -134,7 +137,12 @@ class MainWindow(QMainWindow):
         self.demo = demo
         self.peer: str | None = None
         self.contacts: dict[str, Contact] = {}
-        self.states: dict[str, dict[str, str]] = {}
+        self.states: dict[str, dict[str, Any]] = {}
+        self.call_data: dict[str, Any] | None = None
+        self.audio = AudioRuntime(store.audio_settings())
+        self._last_mute: bool | None = None
+        self.audio.fault.connect(self._audio_fault)
+        self.audio.controls_changed.connect(self._audio_controls)
         self.drafts: dict[str, str] = {}
         self.unread: dict[str, int] = {}
         self.bridge: Bridge | None = None
@@ -160,12 +168,16 @@ class MainWindow(QMainWindow):
         else:
             self.bridge = Bridge(identity, store)
             self.bridge.domain_event.connect(self._event)
+            self.audio.receive = self.bridge.take_voice_packets
+            self.audio.packet.connect(self.bridge.send_voice_packet)
             self.bridge.start()
         for shortcut, callback in [
             ("Ctrl+N", self.add_contact),
             ("Ctrl+F", self._focus_search),
             ("Ctrl+,", self.settings),
             ("Ctrl+P", self.edit_profile),
+            ("Ctrl+Shift+A", self.audio_settings),
+            ("Ctrl+Shift+M", self.toggle_microphone),
             ("Ctrl+L", self.close),
         ]:
             QShortcut(QKeySequence(shortcut), self).activated.connect(callback)
@@ -197,6 +209,11 @@ class MainWindow(QMainWindow):
             Qt.AlignmentFlag.AlignHCenter,
         )
         layout.addStretch()
+        layout.addWidget(
+            button("headphones", "Голос и звук · Ctrl+Shift+A", self.audio_settings),
+            0,
+            Qt.AlignmentFlag.AlignHCenter,
+        )
         layout.addWidget(
             button("settings", "Соединение · Ctrl+,", self.settings),
             0,
@@ -295,12 +312,20 @@ class MainWindow(QMainWindow):
         self.e2ee.setToolTip("Содержимое сообщений и файлов всегда зашифровано между устройствами")
         head.addWidget(self.e2ee)
         head.addSpacing(10)
+        self.call_button = button("phone", "Голосовой звонок", self.start_call)
+        self.call_button.setEnabled(False)
+        head.addWidget(self.call_button)
         head.addWidget(button("search", "Поиск в текущем диалоге · Ctrl+F", self._focus_search))
         self.info_button = button(
             "info", "Показать или скрыть сведения о диалоге", self._toggle_details
         )
         head.addWidget(self.info_button)
         layout.addWidget(header)
+        self.call_bar = CallBar(self.audio)
+        self.call_bar.accept_requested.connect(self.accept_call)
+        self.call_bar.hangup_requested.connect(self.hangup_call)
+        self.call_bar.settings_requested.connect(self.audio_settings)
+        layout.addWidget(self.call_bar)
         self.message_search = QLineEdit()
         self.message_search.setPlaceholderText("Найти в сообщениях и именах файлов…")
         self.message_search.addAction(icon("search"), QLineEdit.ActionPosition.LeadingPosition)
@@ -593,6 +618,19 @@ class MainWindow(QMainWindow):
         else:
             text = "Не в сети · сообщения останутся в очереди"
         self.chat_status.setText(text)
+        self.call_button.setEnabled(
+            bool(
+                not self.demo
+                and not self.call_data
+                and state.get("state") == "online"
+                and state.get("voice")
+            )
+        )
+        self.call_button.setToolTip(
+            "Голосовой звонок"
+            if state.get("voice")
+            else "Для звонка оба собеседника должны быть в сети и поддерживать голос"
+        )
 
     def _render_messages(self) -> None:
         if not self.peer:
@@ -696,7 +734,39 @@ class MainWindow(QMainWindow):
         return frame
 
     def _event(self, kind: str, data: Any) -> None:
-        if kind == "error":
+        if kind == "call":
+            name = (
+                self.contacts[data["peer"]].name if data["peer"] in self.contacts else "Собеседник"
+            )
+            self.call_bar.show_call(data, name)
+            if data["state"] == "ended":
+                self.audio.stop()
+                self.call_data = None
+                self._last_mute = None
+                reasons = {
+                    "busy": "Собеседник уже разговаривает",
+                    "declined": "Собеседник отклонил звонок",
+                    "timeout": "Нет ответа на звонок",
+                    "connection_lost": "Связь прервана. Микрофон выключен; можно позвонить снова.",
+                    "audio_unavailable": "Аудиоустройство недоступно",
+                }
+                self.notify(reasons.get(data.get("reason", ""), "Звонок завершён"))
+            else:
+                self.call_data = data
+                if data["state"] == "incoming":
+                    if self.audio.mode in {"test", "speaker"}:
+                        self.audio.stop()
+                    QApplication.alert(self, 3000)
+                elif data["state"] == "active" and self.audio.mode != "call":
+                    try:
+                        self.audio.start("call")
+                    except (ValueError, OSError) as exc:
+                        self._audio_fault(str(exc))
+            self._update_status()
+        elif kind == "call_stats":
+            self.audio.network_stats.emit(data)
+            self.call_bar.show_stats(data)
+        elif kind == "error":
             self.notify(str(data), error=True)
         elif kind == "profile":
             self._refresh_contacts()
@@ -831,6 +901,75 @@ class MainWindow(QMainWindow):
             self.chat_name.setText(contact.name)
             self.header_avatar.set_profile(contact.name, contact.id, contact.profile)
 
+    def start_call(self) -> None:
+        """Invite an online peer after checking devices without opening the microphone."""
+        if not self.peer or not self.bridge:
+            self.notify("В демонстрации звонки отключены")
+            return
+        try:
+            self.audio.check_devices()
+        except (ValueError, OSError) as exc:
+            self.notify(f"{exc}. Откройте «Голос и звук».", error=True)
+            return
+        if self.audio.mode in {"test", "speaker"}:
+            self.audio.stop()
+        self.bridge.submit(self.bridge.engine.voice.invite(self.peer))
+
+    def accept_call(self) -> None:
+        """Explicitly consent to a call; hardware waits until media keys are confirmed."""
+        if not self.bridge or not self.call_data:
+            return
+        try:
+            self.audio.check_devices()
+            self.bridge.submit(self.bridge.engine.voice.accept())
+        except (ValueError, OSError) as exc:
+            self.notify(str(exc), error=True)
+            self.bridge.submit(self.bridge.engine.voice.hangup("audio_unavailable"))
+
+    def hangup_call(self) -> None:
+        """Release capture immediately, without waiting for a network acknowledgement."""
+        self.audio.stop()
+        if self.bridge:
+            reason = (
+                "declined"
+                if self.call_data and self.call_data.get("state") == "incoming"
+                else "ended"
+            )
+            self.bridge.submit(self.bridge.engine.voice.hangup(reason))
+
+    def toggle_microphone(self) -> None:
+        """Hard-mute the microphone only during a live call."""
+        if self.audio.mode == "call":
+            self.audio.set_muted(not self.audio.muted)
+
+    def _audio_controls(self) -> None:
+        if self.bridge and self.call_data and self.audio.mode == "call":
+            muted = (
+                self.audio.muted
+                or self.audio.deafened
+                or (self.audio.settings.push_to_talk and not self.audio.ptt_pressed)
+            )
+            if muted != self._last_mute:
+                self._last_mute = muted
+                self.bridge.submit(self.bridge.engine.voice.set_muted(muted))
+
+    def _audio_fault(self, message: str) -> None:
+        self.audio.stop()
+        self.notify(message, error=True)
+        if self.bridge and self.call_data:
+            self.bridge.submit(self.bridge.engine.voice.hangup("audio_unavailable"))
+
+    def audio_settings(self) -> None:
+        """Open local audio controls without starting capture merely by opening the dialog."""
+        dialog = AudioDialog(self.audio, self)
+        if dialog.exec():
+            try:
+                self.store.save_audio_settings(dialog.settings)
+                self.audio.configure(dialog.settings)
+                self.notify("Настройки голоса сохранены на этом устройстве")
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                self.notify(f"Не удалось сохранить звук: {exc}", error=True)
+
     def _composer_changed(self) -> None:
         length = len(self.composer.toPlainText().strip())
         self.send_button.setEnabled(bool(self.peer and 0 < length <= MAX_TEXT_SIZE))
@@ -894,6 +1033,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Flush networking and history before closing the unlocked profile."""
+        self.audio.stop()
         if self.bridge:
             self.bridge.stop()
         self.store.close()

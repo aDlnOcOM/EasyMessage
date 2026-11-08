@@ -35,12 +35,14 @@ from easymessage.models import (
 from easymessage.storage import Store
 from easymessage.transport import (
     HANDSHAKE_LIMIT,
+    Stream,
     close_stream,
     open_direct,
     open_tor,
     read_frame,
     write_frame,
 )
+from easymessage.voice import SIGNALS, VOICE_CAPABILITY, VoiceService
 
 logger = logging.getLogger(__name__)
 EventSink = Callable[[str, Any], None]
@@ -57,6 +59,7 @@ class Link:
     route: str
     initiator: bool
     supports_profile: bool = False
+    supports_voice: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def send(self, payload: dict[str, Any]) -> None:
@@ -80,6 +83,38 @@ class Messenger:
         self._connectors: dict[str, asyncio.Task[Any]] = {}
         self._stopping = False
         self._incoming = 0
+        self.voice = VoiceService(
+            self._send_call_signal,
+            self._open_media,
+            emit,
+            lambda peer: self.links[peer].initiator if peer in self.links else True,
+        )
+
+    async def _send_call_signal(self, peer: str, payload: dict[str, Any]) -> None:
+        link = self.links.get(peer)
+        if link is None:
+            raise ValueError("Для звонка собеседник должен быть в сети")
+        if not link.supports_voice:
+            raise ValueError("Для звонка обновите оба клиента до версии с поддержкой голоса")
+        await link.send(payload)
+
+    async def _open_media(self, peer: str) -> Stream:
+        contact = await self._require_peer(peer)
+        link = self.links.get(peer)
+        if link is None:
+            raise ValueError("Соединение с собеседником прервано")
+        if self.settings.tor_only or link.route == "Tor":
+            if not contact.tor:
+                raise ValueError("В карточке собеседника нет onion-адреса для звонка")
+            return await open_tor(contact.tor, self.settings)
+        if contact.direct:
+            try:
+                return await open_direct(contact.direct)
+            except (OSError, TimeoutError):
+                pass
+        if contact.tor and self.settings.tor_enabled:
+            return await open_tor(contact.tor, self.settings)
+        raise OSError("Не удалось открыть отдельное соединение для голоса")
 
     def _spawn(self, coroutine: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coroutine)
@@ -171,6 +206,10 @@ class Messenger:
         try:
             async with asyncio.timeout(12):
                 hello = json.loads(await read_frame(reader, HANDSHAKE_LIMIT))
+            if hello.get("type") == "voice_connect":
+                await self.voice.accept_media(hello, reader, writer)
+                return
+            async with asyncio.timeout(12):
                 peer = verify_handshake(hello)
                 await self._require_peer(peer)
                 if (
@@ -183,7 +222,7 @@ class Messenger:
                     self.identity,
                     {
                         "role": "reply",
-                        "capabilities": ["profile-v1"],
+                        "capabilities": ["profile-v1", VOICE_CAPABILITY],
                         "ephemeral": ephemeral.public_key.encode().hex(),
                         "challenge": secrets.token_hex(32),
                         "hello_hash": hashlib.sha256(canonical(hello)).hexdigest(),
@@ -203,6 +242,7 @@ class Messenger:
                     "Входящее P2P",
                     False,
                     supports_profile="profile-v1" in hello.get("capabilities", []),
+                    supports_voice=VOICE_CAPABILITY in hello.get("capabilities", []),
                 )
                 await link.send({"type": "ready"})
                 if cipher.decrypt(await read_frame(reader, HANDSHAKE_LIMIT)) != {"type": "ready"}:
@@ -228,7 +268,7 @@ class Messenger:
                     self.identity,
                     {
                         "role": "hello",
-                        "capabilities": ["profile-v1"],
+                        "capabilities": ["profile-v1", VOICE_CAPABILITY],
                         "recipient": contact.public_key,
                         "ephemeral": ephemeral.public_key.encode().hex(),
                         "challenge": secrets.token_hex(32),
@@ -254,6 +294,7 @@ class Messenger:
                     "Tor" if tor else "Прямое P2P",
                     True,
                     supports_profile="profile-v1" in reply.get("capabilities", []),
+                    supports_voice=VOICE_CAPABILITY in reply.get("capabilities", []),
                 )
                 await link.send({"type": "ready"})
                 if cipher.decrypt(await read_frame(reader, HANDSHAKE_LIMIT)) != {"type": "ready"}:
@@ -300,7 +341,10 @@ class Messenger:
                 return
             await close_stream(existing.writer)
         self.links[link.peer] = link
-        self.emit("peer", {"id": link.peer, "state": "online", "route": link.route})
+        self.emit(
+            "peer",
+            {"id": link.peer, "state": "online", "route": link.route, "voice": link.supports_voice},
+        )
         sender = self._spawn(self._send_loop(link))
         try:
             while not self._stopping:
@@ -309,6 +353,8 @@ class Messenger:
                 kind = payload.get("type")
                 if kind == "message":
                     await self._receive(link, payload)
+                elif kind in SIGNALS and link.supports_voice:
+                    await self.voice.receive_signal(link.peer, payload)
                 elif kind == "profile" and link.supports_profile:
                     profile = PublicProfile.from_dict(payload["profile"])
                     await asyncio.to_thread(self.store.update_peer_profile, link.peer, profile)
@@ -328,6 +374,7 @@ class Messenger:
                 await sender
             if self.links.get(link.peer) is link:
                 self.links.pop(link.peer, None)
+                await self.voice.peer_disconnected(link.peer)
                 self.emit("peer", {"id": link.peer, "state": "offline", "route": ""})
 
     async def _send_loop(self, link: Link) -> None:
@@ -418,6 +465,7 @@ class Messenger:
     async def stop(self) -> None:
         """Stop listener, peer tasks and streams before the profile is closed."""
         self._stopping = True
+        await self.voice.stop()
         if self._server:
             self._server.close()
             await self._server.wait_closed()

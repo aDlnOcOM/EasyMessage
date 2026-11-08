@@ -216,3 +216,113 @@ def test_avatar_crop_and_metadata_removal(app: QApplication, tmp_path: Path) -> 
     bad.write_text("<svg></svg>")
     with pytest.raises(ValueError):
         read_avatar_source(bad)
+
+
+def test_audio_dialog_does_not_capture_on_open_and_cancel_restores_settings(
+    window: MainWindow,
+) -> None:
+    from easymessage.ui.audio_dialog import AudioDialog
+
+    original = window.audio.settings
+    dialog = AudioDialog(window.audio, window)
+    assert window.audio.mode == "idle"
+    assert window.audio.source is None
+    dialog.gain.setValue(175)
+    dialog.noise.setCurrentIndex(2)
+    assert window.audio.settings.input_gain == 175
+    assert window.store.audio_settings().input_gain == 100
+    dialog.reject()
+    assert window.audio.settings == original
+    assert window.audio.source is None
+    dialog = AudioDialog(window.audio, window)
+    dialog.gain.setValue(140)
+    dialog.save()
+    window.store.save_audio_settings(dialog.settings)
+    assert window.store.audio_settings().input_gain == 140
+    assert window.audio.source is None
+
+
+def test_microphone_test_requires_explicit_action(
+    window: MainWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from easymessage.ui.audio_dialog import AudioDialog
+
+    started: list[str] = []
+
+    def start(mode: str) -> None:
+        started.append(mode)
+        window.audio.mode = mode
+
+    monkeypatch.setattr(window.audio, "start", start)
+    transmitted: list[bytes] = []
+    window.audio.packet.connect(transmitted.append)
+    dialog = AudioDialog(window.audio, window)
+    assert not started
+    QTest.mouseClick(dialog.test_button, Qt.MouseButton.LeftButton)
+    assert started == ["test"]
+    assert not transmitted
+    dialog.reject()
+    assert window.audio.mode == "idle"
+
+
+def test_hard_mute_releases_capture_and_ptt_releases_on_focus_loss(
+    window: MainWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+
+    from easymessage.audio import AudioSettings
+
+    stopped: list[bool] = []
+    opened: list[bool] = []
+
+    class Source:
+        def stop(self) -> None:
+            stopped.append(True)
+
+        def deleteLater(self) -> None:
+            return None
+
+    window.audio.mode = "call"
+    window.audio.source = Source()  # type: ignore[assignment]
+    monkeypatch.setattr(window.audio, "_open_input", lambda: opened.append(True))
+    window.audio.set_muted(True)
+    assert stopped == [True] and window.audio.source is None
+    window.audio.set_muted(False)
+    assert opened == [True]
+    window.audio.settings = AudioSettings(push_to_talk=True)
+    press = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F8, Qt.KeyboardModifier.NoModifier)
+    window.audio.eventFilter(window, press)
+    assert window.audio.ptt_pressed
+    window.audio.eventFilter(window, QEvent(QEvent.Type.ApplicationDeactivate))
+    assert not window.audio.ptt_pressed
+    restarted: list[dict[str, bool]] = []
+
+    def restart(mode: str, *, muted: bool = False, deafened: bool = False) -> None:
+        restarted.append({"muted": muted, "deafened": deafened})
+
+    monkeypatch.setattr(window.audio, "start", restart)
+    window.audio.muted = True
+    from dataclasses import replace
+
+    window.audio.configure(replace(window.audio.settings, input_device="another-device"))
+    assert restarted == [{"muted": True, "deafened": False}]
+
+
+def test_audio_rate_and_device_format_conversion(app: QApplication) -> None:
+    import numpy as np
+    from PySide6.QtMultimedia import QAudioFormat
+
+    from easymessage.ui.audio_runtime import RateConverter, pack_device, unpack_device
+
+    converter = RateConverter(44100, 48000)
+    source = np.linspace(-0.5, 0.5, 4410)
+    chunks = np.concatenate([converter.convert(source[i : i + 441]) for i in range(0, 4410, 441)])
+    assert abs(len(chunks) - 4800) <= 2
+    assert np.diff(chunks).max() < 0.001
+    fmt = QAudioFormat()
+    fmt.setSampleRate(48000)
+    fmt.setChannelCount(2)
+    fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+    recovered = unpack_device(pack_device(source, fmt), fmt)
+    assert np.max(np.abs(recovered - source)) < 0.0001

@@ -7,6 +7,10 @@ from PySide6.QtSvg import QSvgRenderer
 from easymessage.models import Appearance
 
 ICONS = {
+    "phone": '<path d="m5 3 4 5-2 3a15 15 0 0 0 6 6l3-2 5 4-2 3C8 22 2 16 2 5Z"/>',
+    "mic": '<rect x="8" y="2" width="8" height="13" rx="4"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/>',
+    "mic_off": '<path d="m3 3 18 18M8 8v3a4 4 0 0 0 7 3M8 4a4 4 0 0 1 8 2v5M5 11v1a7 7 0 0 0 11 6M19 11v1M12 19v3M8 22h8"/>',
+    "headphones": '<path d="M3 14v-3a9 9 0 0 1 18 0v3"/><rect x="2" y="12" width="5" height="9" rx="2"/><rect x="17" y="12" width="5" height="9" rx="2"/>',
     "user": '<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>',
     "camera": '<path d="M8 6 10 3h4l2 3h5v15H3V6Z"/><circle cx="12" cy="13" r="4"/>',
     "chat": '<path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-2 2V11.5a9.5 9.5 0 0 1 19 0Z"/><path d="M7 9h9M7 13h6"/>',
@@ -54,6 +58,11 @@ QFrame#Rail { background: #0b1210; border-right: 1px solid #24302b; }
 QFrame#Sidebar { background: #121c18; border-right: 1px solid #26332d; }
 QFrame#Details { background: #121c18; border-left: 1px solid #26332d; }
 QFrame#Header { border-bottom: 1px solid #26332d; }
+QFrame#CallPanel { background: #1a2620; border-bottom: 1px solid #396b4a; }
+QPushButton#Danger { background: #5a2d2c; color: #f8d2cd; border-radius: 9px; }
+QPushButton#Danger:hover { background: #77403c; }
+QProgressBar { background: #334639; border: none; border-radius: 4px; }
+QProgressBar::chunk { background: #b4df93; border-radius: 4px; }
 QFrame#Composer { background: #1a2520; border: 1px solid #35483c; border-radius: 16px; }
 QFrame#Card { background: #1a2620; border: 1px solid #304037; border-radius: 12px; }
 QFrame#BubbleIn { background: #202d25; border: 1px solid #304037; border-radius: 14px; }

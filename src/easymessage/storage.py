@@ -10,6 +10,7 @@ from typing import Any
 
 from nacl.secret import SecretBox
 
+from easymessage.audio import AudioSettings
 from easymessage.models import (
     Contact,
     LocalProfile,
@@ -201,3 +202,15 @@ class Store:
         """Flush and close the profile database."""
         with self._lock:
             self._db.close()
+
+    def audio_settings(self) -> AudioSettings:
+        """Load private device and processing preferences without activating hardware."""
+        rows = self._list("audio_settings")
+        settings = AudioSettings(**rows[0]) if rows else AudioSettings()
+        settings.validate()
+        return settings
+
+    def save_audio_settings(self, settings: AudioSettings) -> None:
+        """Persist validated audio preferences encrypted inside the local profile."""
+        settings.validate()
+        self._put("audio_settings", "local", asdict(settings))

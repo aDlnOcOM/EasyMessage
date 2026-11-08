@@ -32,6 +32,7 @@ from easymessage.models import (
     PublicProfile,
 )
 from easymessage.storage import Store
+from easymessage.ui.audio_dialog import AudioDialog
 from easymessage.ui.dialogs import ProfileDialog
 from easymessage.ui.profile_editor import ProfileEditor
 from easymessage.ui.profile_widgets import normalize_avatar
@@ -211,16 +212,45 @@ def main(argv: list[str] | None = None) -> int:
         "--preview-profile", choices=("profile", "appearance"), help="Редактор профиля в демо"
     )
     parser.add_argument(
+        "--preview-audio", action="store_true", help="Центр управления звуком в демо"
+    )
+    parser.add_argument(
+        "--preview-call", action="store_true", help="Макет голосового звонка без микрофона"
+    )
+    parser.add_argument(
+        "--audio-self-test", action="store_true", help="Проверка Opus и DSP без аудиоустройств"
+    )
+    parser.add_argument(
         "--screenshot", type=Path, help="Сохранить скриншот демо и завершить работу"
     )
     args = parser.parse_args(argv)
+    if args.audio_self_test:
+        try:
+            from easymessage.audio import FRAME_BYTES, AudioSettings, OpusCodec, VoiceProcessor
+
+            codec = OpusCodec()
+            packet = codec.encode(bytes(FRAME_BYTES))[0]
+            if len(codec.decode(packet)) != FRAME_BYTES:
+                raise ValueError("Opus self-test failed")
+            if len(VoiceProcessor(AudioSettings()).process(bytes(FRAME_BYTES))) != FRAME_BYTES:
+                raise ValueError("DSP self-test failed")
+            return 0
+        except Exception:
+            logger.exception("Audio self-test failed")
+            return 1
     if args.screenshot and not args.demo:
         parser.error("--screenshot требует --demo, чтобы не захватить личную переписку")
     if args.preview_profile and not args.demo:
         parser.error("--preview-profile требует --demo")
+    if (args.preview_audio or args.preview_call) and not args.demo:
+        parser.error("Аудиопревью требует --demo")
+    if args.preview_audio and args.preview_profile:
+        parser.error("Выберите одно окно для предпросмотра")
     logging.basicConfig(
         level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
+    # Native Windows file dialogs can block QTimer delivery and stall live audio.
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
     app = QApplication(sys.argv[:1])
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
         font_folder = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
@@ -263,15 +293,27 @@ def main(argv: list[str] | None = None) -> int:
         window.show()
         if args.demo and not args.empty:
             window.contact_list.setCurrentRow(0)
-        preview: ProfileEditor | None = None
+        preview: ProfileEditor | AudioDialog | None = None
         if args.preview_profile:
             preview = ProfileEditor(store.profile(), identity.public_key, window)
             if args.preview_profile == "appearance":
                 preview.tabs.setCurrentIndex(1)
             preview.show()
-            preview.finished.connect(
-                lambda result: window.save_profile(preview.profile) if result and preview else None
+            profile_preview = preview
+            profile_preview.finished.connect(
+                lambda result: window.save_profile(profile_preview.profile) if result else None
             )
+        if args.preview_audio:
+            preview = AudioDialog(window.audio, window)
+            preview.show()
+        if args.preview_call:
+            window.call_bar.show_call(
+                {"state": "active", "remote_muted": False}, "Александра Морозова"
+            )
+            window.call_bar.timer.stop()
+            window.call_bar.subtitle.setText("Демонстрация · микрофон и сеть отключены")
+            window.call_bar.mute_button.setEnabled(False)
+            window.call_bar.deafen_button.setEnabled(False)
         if args.screenshot:
 
             def capture() -> None:

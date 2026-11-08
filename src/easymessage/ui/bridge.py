@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import logging
 import threading
+from collections import deque
 from collections.abc import Coroutine
 from typing import Any
 
@@ -24,8 +25,32 @@ class Bridge(QObject):
     def __init__(self, identity: Identity, store: Store) -> None:
         super().__init__()
         self.loop = asyncio.new_event_loop()
-        self.engine = Messenger(identity, store, self.domain_event.emit)
+        self._audio_lock = threading.Lock()
+        self._audio_packets: deque[bytes] = deque(maxlen=8)
+        self.engine = Messenger(identity, store, self._receive)
         self._worker = threading.Thread(target=self._run, name="easymessage-network", daemon=True)
+
+    def _receive(self, kind: str, data: Any) -> None:
+        if kind == "voice_packet":
+            with self._audio_lock:
+                self._audio_packets.append(data)
+            return
+        if kind == "call" and data.get("state") == "ended":
+            with self._audio_lock:
+                self._audio_packets.clear()
+        self.domain_event.emit(kind, data)
+
+    def take_voice_packets(self) -> list[bytes]:
+        """Drain a bounded mailbox; audio never builds up in Qt's general event queue."""
+        with self._audio_lock:
+            packets = list(self._audio_packets)
+            self._audio_packets.clear()
+            return packets
+
+    def send_voice_packet(self, packet: bytes) -> None:
+        """Hand an encoded frame to the bounded media queue without spawning per-frame futures."""
+        if self._worker.is_alive():
+            self.loop.call_soon_threadsafe(self.engine.voice.queue_packet, packet)
 
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)

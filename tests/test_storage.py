@@ -95,3 +95,20 @@ def test_modified_peer_index_cannot_redirect_outbox(tmp_path: Path) -> None:
             store.message(message.id)
     finally:
         store.close()
+
+
+def test_audio_preferences_are_private_and_encrypted(tmp_path: Path) -> None:
+    from easymessage.audio import AudioSettings
+
+    key = os.urandom(32)
+    store = Store(tmp_path, key)
+    settings = AudioSettings(input_device="private-microphone-id", input_gain=145)
+    store.save_audio_settings(settings)
+    store.close()
+    assert b"private-microphone-id" not in (tmp_path / "history.sqlite3").read_bytes()
+    store = Store(tmp_path, key)
+    try:
+        assert store.audio_settings() == settings
+        assert "input_device" not in store.profile().shared().__dict__
+    finally:
+        store.close()
