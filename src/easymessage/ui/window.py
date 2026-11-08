@@ -1,0 +1,828 @@
+"""Three-pane, keyboard-friendly messenger window with real domain actions."""
+
+import hashlib
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QKeyEvent,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from easymessage.crypto import Identity
+from easymessage.models import MAX_TEXT_SIZE, Contact, Message, fingerprint
+from easymessage.storage import Store
+from easymessage.ui.bridge import Bridge
+from easymessage.ui.dialogs import ContactDialog, SettingsDialog, VerifyDialog, label
+from easymessage.ui.theme import icon
+
+
+def button(name: str, tooltip: str, callback: Any, primary: bool = False) -> QPushButton:
+    """Create an accessible icon action with a visible keyboard focus target."""
+    result = QPushButton()
+    result.setIcon(icon(name, "#172015" if primary else "#a4b8a9"))
+    result.setIconSize(QSize(21, 21))
+    result.setToolTip(tooltip)
+    result.setAccessibleName(tooltip)
+    result.setCursor(Qt.CursorShape.PointingHandCursor)
+    result.setFixedSize(42, 42)
+    result.clicked.connect(callback)
+    if primary:
+        result.setObjectName("Primary")
+    return result
+
+
+def avatar(name: str, key: str, size: int = 44) -> QLabel:
+    """Create a local, deterministic avatar without requesting a remote image."""
+    colors = [("#3f5541", "#c2ddb4"), ("#4d4b3e", "#e7dbad"), ("#3b4e50", "#c2dadd")]
+    background, foreground = colors[hashlib.sha256(key.encode()).digest()[0] % len(colors)]
+    parts = name.split()
+    initials = "".join(p[0] for p in parts[:2]).upper()
+    result = label(initials)
+    result.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    result.setFixedSize(size, size)
+    result.setStyleSheet(
+        f"background: {background}; color: {foreground}; border-radius: {size // 2}px;"
+        f"font-size: {size // 3}px; font-weight: 600;"
+    )
+    return result
+
+
+def clear_layout(layout: QVBoxLayout) -> None:
+    """Dispose a view's previous widgets without retaining stale signal closures."""
+    while layout.count():
+        item = layout.takeAt(0)
+        widget = item.widget() if item else None
+        if widget is not None:
+            widget.deleteLater()
+
+
+class Composer(QTextEdit):
+    """Enter sends; Shift+Enter inserts a newline."""
+
+    def __init__(self, send: Any) -> None:
+        super().__init__()
+        self.send = send
+        self.setObjectName("Input")
+        self.setAcceptRichText(False)
+        self.setPlaceholderText("Сообщение, которое останется между вами…")
+        self.setFixedHeight(58)
+        self.setTabChangesFocus(True)
+        self.setAccessibleName("Текст сообщения")
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        """Send only on unmodified Enter while preserving multiline editing."""
+        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter} and not event.modifiers():
+            self.send()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+
+class PrivacyArt(QWidget):
+    """Quiet geometric illustration, drawn natively at any display scale."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(230, 210)
+
+    def paintEvent(self, event: Any) -> None:
+        """Paint orbital connection rings and a private conversation symbol."""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(115, 105)
+        for radius, color in [(94, "#213027"), (72, "#2a3e2d"), (50, "#354e35")]:
+            painter.setPen(QPen(QColor(color), 1))
+            painter.drawEllipse(-radius, -radius, radius * 2, radius * 2)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#203326"))
+        painter.drawRoundedRect(-35, -35, 70, 70, 20, 20)
+        painter.setPen(QPen(QColor("#badc9e"), 2))
+        painter.drawRoundedRect(-17, -7, 34, 29, 6, 6)
+        painter.drawArc(-10, -24, 20, 29, 0, 180 * 16)
+        painter.drawLine(0, 4, 0, 12)
+        for x, y, radius in [(-83, -44, 5), (65, 68, 4), (87, -33, 3), (-35, 62, 3)]:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#a7ca88"))
+            painter.drawEllipse(x, y, radius * 2, radius * 2)
+        painter.end()
+
+
+class MainWindow(QMainWindow):
+    """Present local history, peer connectivity and explicit trust decisions."""
+
+    def __init__(self, identity: Identity, store: Store, *, demo: bool = False) -> None:
+        super().__init__()
+        self.identity = identity
+        self.store = store
+        self.demo = demo
+        self.peer: str | None = None
+        self.contacts: dict[str, Contact] = {}
+        self.states: dict[str, dict[str, str]] = {}
+        self.drafts: dict[str, str] = {}
+        self.unread: dict[str, int] = {}
+        self.bridge: Bridge | None = None
+        self.setWindowTitle("EasyMessage · личное остаётся личным")
+        self.setMinimumSize(1100, 720)
+        self.resize(1440, 900)
+        self.setWindowIcon(icon("chat", "#b4df93", 32))
+        root = QWidget()
+        root.setObjectName("Root")
+        self.setCentralWidget(root)
+        layout = QHBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self._rail())
+        layout.addWidget(self._sidebar())
+        layout.addWidget(self._center(), 1)
+        layout.addWidget(self._details())
+        self._refresh_contacts()
+        if demo:
+            self.status_label.setText("Демонстрация · сеть отключена")
+            self.status_label.setStyleSheet("color: #d3c99b; font-size: 11px;")
+        else:
+            self.bridge = Bridge(identity, store)
+            self.bridge.domain_event.connect(self._event)
+            self.bridge.start()
+        for shortcut, callback in [
+            ("Ctrl+N", self.add_contact),
+            ("Ctrl+F", self._focus_search),
+            ("Ctrl+,", self.settings),
+            ("Ctrl+L", self.close),
+        ]:
+            QShortcut(QKeySequence(shortcut), self).activated.connect(callback)
+
+    def _rail(self) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("Rail")
+        frame.setFixedWidth(76)
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(13, 24, 13, 22)
+        layout.setSpacing(16)
+        brand = label("e")
+        brand.setFixedSize(48, 48)
+        brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        brand.setStyleSheet(
+            "background: #b4df93; color: #172515; border-radius: 15px; "
+            "font-size: 37px; font-weight: 600;"
+        )
+        layout.addWidget(brand)
+        layout.addSpacing(21)
+        chats = button("chat", "Диалоги", self._focus_contacts)
+        chats.setObjectName("RailButton")
+        chats.setCheckable(True)
+        chats.setChecked(True)
+        layout.addWidget(chats, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(
+            button("plus", "Добавить собеседника · Ctrl+N", self.add_contact),
+            0,
+            Qt.AlignmentFlag.AlignHCenter,
+        )
+        layout.addStretch()
+        layout.addWidget(
+            button("settings", "Настройки · Ctrl+,", self.settings),
+            0,
+            Qt.AlignmentFlag.AlignHCenter,
+        )
+        layout.addWidget(
+            button("lock", "Заблокировать и закрыть · Ctrl+L", self.close),
+            0,
+            Qt.AlignmentFlag.AlignHCenter,
+        )
+        profile = avatar(self.store.settings().name, self.identity.public_key, 36)
+        profile.setToolTip("Локальный профиль · без аккаунта")
+        layout.addWidget(profile, 0, Qt.AlignmentFlag.AlignHCenter)
+        return frame
+
+    def _sidebar(self) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("Sidebar")
+        frame.setFixedWidth(292)
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        head = QWidget()
+        top = QVBoxLayout(head)
+        top.setContentsMargins(22, 25, 20, 16)
+        top.setSpacing(10)
+        top.addWidget(label("EasyMessage", "Title"))
+        top.addWidget(label("ВАШИ РАЗГОВОРЫ. ВАШИ ПРАВИЛА.", "Eyebrow"))
+        top.addSpacing(16)
+        row = QHBoxLayout()
+        title = label("Сообщения")
+        title.setStyleSheet("font-size: 16px; font-weight: 600;")
+        row.addWidget(title)
+        row.addStretch()
+        self.contact_count = label("0", "Muted")
+        row.addWidget(self.contact_count)
+        top.addLayout(row)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Поиск собеседника")
+        self.search.addAction(icon("search"), QLineEdit.ActionPosition.LeadingPosition)
+        self.search.textChanged.connect(self._filter_contacts)
+        top.addWidget(self.search)
+        layout.addWidget(head)
+        self.contact_list = QListWidget()
+        self.contact_list.setSpacing(3)
+        self.contact_list.currentItemChanged.connect(self._select_contact)
+        layout.addWidget(self.contact_list, 1)
+        self.no_contacts = label("Пока никого нет.\nДобавьте первого собеседника.", "Muted", True)
+        self.no_contacts.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.no_contacts.setContentsMargins(22, 20, 22, 20)
+        layout.addWidget(self.no_contacts)
+        bottom = QWidget()
+        foot = QVBoxLayout(bottom)
+        foot.setContentsMargins(20, 16, 20, 20)
+        foot.setSpacing(12)
+        add = QPushButton("  Новый диалог")
+        add.setIcon(icon("plus", "#172015"))
+        add.setObjectName("Primary")
+        add.clicked.connect(self.add_contact)
+        foot.addWidget(add)
+        self.status_label = label("Запускаем локальный узел…", "Muted", True)
+        self.status_label.setStyleSheet("font-size: 11px; color: #8d9e90;")
+        foot.addWidget(self.status_label)
+        foot.addWidget(label("v0.1.0-alpha.1  ·  На вашем устройстве", "Eyebrow"))
+        layout.addWidget(bottom)
+        return frame
+
+    def _center(self) -> QWidget:
+        frame = QWidget()
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        header = QFrame()
+        header.setObjectName("Header")
+        header.setFixedHeight(94)
+        head = QHBoxLayout(header)
+        head.setContentsMargins(28, 16, 24, 16)
+        self.header_avatar = avatar("EM", "em", 44)
+        head.addWidget(self.header_avatar)
+        titles = QVBoxLayout()
+        titles.setSpacing(4)
+        self.chat_name = label("Ваше пространство")
+        self.chat_name.setStyleSheet("font-size: 16px; font-weight: 600;")
+        self.chat_status = label("Без аккаунтов. Без посредников.", "Muted")
+        self.chat_status.setStyleSheet("font-size: 11px; color: #8da58f;")
+        titles.addWidget(self.chat_name)
+        titles.addWidget(self.chat_status)
+        head.addLayout(titles, 1)
+        self.e2ee = label("E2EE", "Pill")
+        self.e2ee.setFixedHeight(27)
+        self.e2ee.setToolTip("Содержимое сообщений и файлов всегда зашифровано между устройствами")
+        head.addWidget(self.e2ee)
+        head.addSpacing(10)
+        head.addWidget(button("search", "Поиск в текущем диалоге · Ctrl+F", self._focus_search))
+        self.info_button = button(
+            "info", "Показать или скрыть сведения о диалоге", self._toggle_details
+        )
+        head.addWidget(self.info_button)
+        layout.addWidget(header)
+        self.message_search = QLineEdit()
+        self.message_search.setPlaceholderText("Найти в сообщениях и именах файлов…")
+        self.message_search.addAction(icon("search"), QLineEdit.ActionPosition.LeadingPosition)
+        close_action = self.message_search.addAction(
+            icon("close"), QLineEdit.ActionPosition.TrailingPosition
+        )
+        close_action.triggered.connect(self._close_search)
+        self.message_search.textChanged.connect(self._render_messages)
+        self.message_search.hide()
+        layout.addWidget(self.message_search)
+        self.toast = label("", "Toast", True)
+        self.toast.hide()
+        layout.addWidget(self.toast)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._welcome())
+        self.message_scroll = QScrollArea()
+        self.message_scroll.setWidgetResizable(True)
+        self.message_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.message_container = QWidget()
+        self.message_layout = QVBoxLayout(self.message_container)
+        self.message_layout.setContentsMargins(30, 20, 30, 20)
+        self.message_layout.setSpacing(13)
+        self.message_scroll.setWidget(self.message_container)
+        self.stack.addWidget(self.message_scroll)
+        layout.addWidget(self.stack, 1)
+        composer_wrap = QWidget()
+        compose = QVBoxLayout(composer_wrap)
+        compose.setContentsMargins(24, 10, 24, 17)
+        compose.setSpacing(9)
+        self.composer_frame = QFrame()
+        self.composer_frame.setObjectName("Composer")
+        row = QHBoxLayout(self.composer_frame)
+        row.setContentsMargins(9, 7, 9, 7)
+        row.setSpacing(7)
+        self.attach = button("attach", "Отправить изображение или файл · до 8 МБ", self.attach_file)
+        row.addWidget(self.attach)
+        self.composer = Composer(self.send_text)
+        self.composer.textChanged.connect(self._composer_changed)
+        row.addWidget(self.composer, 1)
+        self.send_button = button("send", "Отправить · Enter", self.send_text, True)
+        row.addWidget(self.send_button)
+        compose.addWidget(self.composer_frame)
+        hints = QHBoxLayout()
+        hints.addWidget(label("  Сквозное шифрование для каждого сообщения", "Muted"))
+        hints.addStretch()
+        hint = label("Enter — отправить", "Muted")
+        hint.setStyleSheet("font-size: 10px; color: #7b9080;")
+        hints.addWidget(hint)
+        compose.addLayout(hints)
+        layout.addWidget(composer_wrap)
+        self.composer_frame.setEnabled(False)
+        return frame
+
+    def _welcome(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(30, 30, 30, 30)
+        layout.setSpacing(16)
+        layout.addStretch(2)
+        layout.addWidget(PrivacyArt(), 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(
+            label("ПРОСТО ВЫ И ВАШ СОБЕСЕДНИК", "Eyebrow"), 0, Qt.AlignmentFlag.AlignHCenter
+        )
+        hero = label("Личное остаётся\nличным.", "Hero")
+        hero.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(hero)
+        subtitle = label(
+            "Прямое соединение. Сквозное шифрование.\n"
+            "Ни аккаунтов, ни чужих серверов с вашей историей.",
+            "Muted",
+            True,
+        )
+        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(subtitle)
+        layout.addSpacing(8)
+        add = QPushButton("Начать разговор  →")
+        add.setObjectName("Primary")
+        add.clicked.connect(self.add_contact)
+        layout.addWidget(add, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addStretch(3)
+        return widget
+
+    def _details(self) -> QFrame:
+        self.details_frame = QFrame()
+        self.details_frame.setObjectName("Details")
+        self.details_frame.setFixedWidth(266)
+        self.details_layout = QVBoxLayout(self.details_frame)
+        self.details_layout.setContentsMargins(22, 28, 22, 22)
+        self.details_layout.setSpacing(18)
+        self._render_details()
+        return self.details_frame
+
+    def _render_details(self) -> None:
+        clear_layout(self.details_layout)
+        contact = self.contacts.get(self.peer or "")
+        self.details_layout.addWidget(label("СВЕДЕНИЯ О ДИАЛОГЕ", "Eyebrow"))
+        self.details_layout.addSpacing(12)
+        if contact:
+            self.details_layout.addWidget(
+                avatar(contact.name, contact.id, 72), 0, Qt.AlignmentFlag.AlignHCenter
+            )
+            name = label(contact.name, "Title", True)
+            name.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.details_layout.addWidget(name)
+            status = label(
+                "Ключ проверен" if contact.verified else "Ключ ещё не проверен",
+                "Green" if contact.verified else "Muted",
+            )
+            status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.details_layout.addWidget(status)
+        card = QFrame()
+        card.setObjectName("Card")
+        secure = QVBoxLayout(card)
+        secure.setContentsMargins(16, 17, 16, 17)
+        secure.setSpacing(12)
+        lock = label("◈  Сквозное шифрование", "Green")
+        lock.setStyleSheet("font-weight: 600; color: #b6d99d;")
+        secure.addWidget(lock)
+        secure.addWidget(
+            label("Текст, изображения и файлы доступны только участникам разговора.", "Muted", True)
+        )
+        self.details_layout.addWidget(card)
+        if contact:
+            self.details_layout.addWidget(label("КЛЮЧ СОБЕСЕДНИКА", "Eyebrow"))
+            groups = fingerprint(contact.public_key).split()
+            value = label("\n".join(" ".join(groups[i : i + 4]) for i in range(0, 16, 4)))
+            value.setStyleSheet(
+                "font-family: Consolas; font-size: 12px; color: #a8bbac; line-height: 1.5;"
+            )
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.details_layout.addWidget(value)
+            verify = QPushButton("Проверить ключи")
+            verify.setObjectName("Outline")
+            verify.setIcon(icon("shield", "#bad99f"))
+            verify.clicked.connect(self.verify_peer)
+            self.details_layout.addWidget(verify)
+            self.details_layout.addSpacing(5)
+            self.details_layout.addWidget(label("СОЕДИНЕНИЕ", "Eyebrow"))
+            state = self.states.get(contact.id, {})
+            route = state.get("route") or "Ожидание собеседника"
+            self.details_layout.addWidget(label(route, "Muted", True))
+            addresses = []
+            if contact.direct:
+                addresses.append(f"P2P  ·  {contact.direct.host}:{contact.direct.port}")
+            if contact.tor:
+                addresses.append("Tor  ·  onion-адрес добавлен")
+            self.details_layout.addWidget(
+                label("\n".join(addresses) or "Адреса не указаны в карточке", "Muted", True)
+            )
+            attachments = sum(m.kind != "text" for m in self.store.messages(contact.id))
+            self.details_layout.addWidget(label(f"Вложения в истории: {attachments}", "Muted"))
+        else:
+            for title, text in [
+                (
+                    "01  /  ДОБАВЬТЕ СОБЕСЕДНИКА",
+                    "Обменяйтесь личными карточками без поиска по общей базе.",
+                ),
+                ("02  /  ПРОВЕРЬТЕ КЛЮЧИ", "Сравните отпечатки по доверенному каналу."),
+                (
+                    "03  /  ОБЩАЙТЕСЬ НАПРЯМУЮ",
+                    "Если прямой путь недоступен, поможет настроенный Tor.",
+                ),
+            ]:
+                self.details_layout.addWidget(label(title, "Eyebrow"))
+                self.details_layout.addWidget(label(text, "Muted", True))
+        self.details_layout.addStretch()
+        self.details_layout.addWidget(label("ХРАНИТСЯ ТОЛЬКО У ВАС", "Eyebrow"))
+        self.details_layout.addWidget(
+            label("Локальная история и вложения защищены вашим паролем.", "Muted", True)
+        )
+
+    def _refresh_contacts(self) -> None:
+        self.contacts = {c.id: c for c in self.store.contacts()}
+        messages = self.store.messages()
+        latest: dict[str, Message] = {}
+        for stored_message in messages:
+            latest[stored_message.peer_id] = stored_message
+        selected = self.peer
+        self.contact_list.blockSignals(True)
+        self.contact_list.clear()
+        contacts = sorted(
+            self.contacts.values(),
+            key=lambda c: latest[c.id].created if c.id in latest else 0,
+            reverse=True,
+        )
+        for contact in contacts:
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, contact.id)
+            item.setSizeHint(QSize(260, 88))
+            widget = QWidget()
+            row = QHBoxLayout(widget)
+            row.setContentsMargins(12, 13, 12, 13)
+            row.setSpacing(11)
+            row.addWidget(avatar(contact.name, contact.id))
+            text = QVBoxLayout()
+            text.setSpacing(7)
+            name = label(contact.name)
+            name.setStyleSheet("font-weight: 600;")
+            text.addWidget(name)
+            message = latest.get(contact.id)
+            preview = "Начните разговор"
+            if message:
+                preview = message.text if message.kind == "text" else "▧  " + message.filename
+                if message.outgoing:
+                    preview = "Вы: " + preview
+            text.addWidget(
+                label(preview.replace("\n", " ")[:21] + ("…" if len(preview) > 21 else ""), "Muted")
+            )
+            row.addLayout(text, 1)
+            tail = QVBoxLayout()
+            tail.setSpacing(7)
+            stamp = datetime.fromtimestamp(message.created).strftime("%H:%M") if message else ""
+            stamp_label = label(stamp, "Muted")
+            stamp_label.setStyleSheet("font-size: 10px; color: #8a9e90;")
+            tail.addWidget(stamp_label)
+            state = self.states.get(contact.id, {}).get("state")
+            tail.addWidget(
+                label(
+                    str(self.unread.get(contact.id))
+                    if self.unread.get(contact.id)
+                    else ("●" if state == "online" else ""),
+                    "Green",
+                ),
+                0,
+                Qt.AlignmentFlag.AlignRight,
+            )
+            row.addLayout(tail)
+            widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            self.contact_list.addItem(item)
+            self.contact_list.setItemWidget(item, widget)
+            if contact.id == selected:
+                self.contact_list.setCurrentItem(item)
+        self.contact_list.blockSignals(False)
+        self.contact_count.setText(str(len(contacts)))
+        self.no_contacts.setVisible(not contacts)
+        self._filter_contacts()
+
+    def _filter_contacts(self) -> None:
+        query = self.search.text().strip().casefold()
+        for index in range(self.contact_list.count()):
+            item = self.contact_list.item(index)
+            item.setHidden(
+                query not in self.contacts[item.data(Qt.ItemDataRole.UserRole)].name.casefold()
+            )
+
+    def _select_contact(
+        self, current: QListWidgetItem | None, previous: QListWidgetItem | None
+    ) -> None:
+        if not current:
+            return
+        if self.peer:
+            self.drafts[self.peer] = self.composer.toPlainText()
+        self.peer = current.data(Qt.ItemDataRole.UserRole)
+        self.unread[self.peer] = 0
+        contact = self.contacts[self.peer]
+        self.chat_name.setText(contact.name)
+        self.header_avatar.setText("".join(part[0] for part in contact.name.split()[:2]).upper())
+        self.composer.setPlainText(self.drafts.get(self.peer, ""))
+        self.composer_frame.setEnabled(True)
+        self.stack.setCurrentIndex(1)
+        self.message_search.clear()
+        self._update_status()
+        self._render_messages()
+        self._render_details()
+        self.composer.setFocus()
+
+    def _update_status(self) -> None:
+        if not self.peer:
+            return
+        state = self.states.get(self.peer, {})
+        if self.demo:
+            text = "Демонстрационный диалог · сеть отключена"
+        elif state.get("state") == "online":
+            text = f"В сети  ·  {state['route']}  ·  E2EE"
+        elif state.get("state") == "connecting":
+            text = "Подключаемся к собеседнику…"
+        else:
+            text = "Не в сети · сообщения останутся в очереди"
+        self.chat_status.setText(text)
+
+    def _render_messages(self) -> None:
+        if not self.peer:
+            return
+        clear_layout(self.message_layout)
+        messages = self.store.messages(self.peer)
+        query = self.message_search.text().strip().casefold()
+        if query:
+            messages = [m for m in messages if query in (m.text + " " + m.filename).casefold()]
+        if not messages:
+            self.message_layout.addStretch()
+            empty = label(
+                "Ничего не найдено"
+                if query
+                else "Это начало вашего разговора.\n"
+                "Напишите первое сообщение — оно будет зашифровано.",
+                "Muted",
+                True,
+            )
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.message_layout.addWidget(empty)
+            self.message_layout.addStretch()
+            return
+        date = ""
+        for message in messages:
+            day = datetime.fromtimestamp(message.created).strftime("%d.%m.%Y")
+            if day != date:
+                date = day
+                day_label = label(day, "Muted")
+                day_label.setStyleSheet("font-size: 10px; color: #839b87; padding: 9px;")
+                self.message_layout.addWidget(day_label, 0, Qt.AlignmentFlag.AlignHCenter)
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            bubble = self._bubble(message)
+            if message.outgoing:
+                row_layout.addStretch(1)
+                row_layout.addWidget(bubble)
+            else:
+                row_layout.addWidget(bubble)
+                row_layout.addStretch(1)
+            self.message_layout.addWidget(row)
+        self.message_layout.addStretch(1)
+        QTimer.singleShot(
+            100,
+            lambda: self.message_scroll.verticalScrollBar().setValue(
+                self.message_scroll.verticalScrollBar().maximum()
+            ),
+        )
+
+    def _bubble(self, message: Message) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("BubbleOut" if message.outgoing else "BubbleIn")
+        frame.setMaximumWidth(465)
+        frame.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(15, 11, 15, 10)
+        layout.setSpacing(8)
+        if message.kind == "text":
+            body = label(message.text, wrap=True)
+            body.setStyleSheet("font-size: 14px; line-height: 1.4;")
+            body.ensurePolished()
+            body.setMinimumWidth(
+                min(360, max(160, body.fontMetrics().horizontalAdvance(message.text) + 4))
+            )
+            body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            layout.addWidget(body)
+        else:
+            if message.kind == "image":
+                try:
+                    pixmap = QPixmap()
+                    pixmap.loadFromData(self.store.read_blob(message.blob_id))
+                    if not pixmap.isNull():
+                        preview = QLabel()
+                        preview.setPixmap(
+                            pixmap.scaled(
+                                330,
+                                185,
+                                Qt.AspectRatioMode.KeepAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation,
+                            )
+                        )
+                        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                        layout.addWidget(preview)
+                except (ValueError, OSError):
+                    pass
+            download = QPushButton(message.filename)
+            download.setToolTip("Сохранить файл…")
+            download.setIcon(icon("image" if message.kind == "image" else "file", "#c6dcb4"))
+            download.setStyleSheet("text-align: left; padding: 3px 0; font-weight: 600;")
+            download.clicked.connect(lambda checked=False, m=message: self.save_attachment(m))
+            layout.addWidget(download)
+            layout.addWidget(label(f"{message.size / 1024:.1f} КБ  ·  Сохранить ↓", "Muted"))
+        footer = datetime.fromtimestamp(message.created).strftime("%H:%M")
+        if message.outgoing:
+            footer += "  ·  Доставлено" if message.status == "delivered" else "  ·  В очереди"
+        meta = label(footer, "Muted")
+        meta.setStyleSheet("font-size: 10px; color: #a1b59e;")
+        layout.addWidget(meta, 0, Qt.AlignmentFlag.AlignRight)
+        return frame
+
+    def _event(self, kind: str, data: Any) -> None:
+        if kind == "error":
+            self.notify(str(data), error=True)
+        elif kind == "listener":
+            self.status_label.setText(
+                f"●  Локальный узел · порт {data['port']}"
+                if data["ok"]
+                else "●  Входящий порт недоступен"
+            )
+        elif kind == "peer":
+            self.states[data["id"]] = data
+            self._update_status()
+            self._refresh_contacts()
+            if data["id"] == self.peer:
+                self._render_details()
+        elif kind in {"changed", "received"}:
+            if kind == "received" and data != self.peer:
+                self.unread[data] = self.unread.get(data, 0) + 1
+                QApplication.alert(self, 1500)
+            self._refresh_contacts()
+            if data is None or data == self.peer:
+                self._render_messages()
+                self._render_details()
+
+    def notify(self, text: str, *, error: bool = False) -> None:
+        """Show a nonmodal status message without interrupting typing."""
+        self.toast.setText(text)
+        self.toast.setObjectName("Error" if error else "Toast")
+        self.toast.style().unpolish(self.toast)
+        self.toast.style().polish(self.toast)
+        self.toast.show()
+        QTimer.singleShot(9000, self.toast.hide)
+
+    def add_contact(self) -> None:
+        """Import or refresh a contact, preserving verification only for the same key."""
+        dialog = ContactDialog(self.identity.public_key, self)
+        if dialog.exec() and dialog.contact:
+            contact = dialog.contact
+            existing = self.contacts.get(contact.id)
+            if existing:
+                contact.verified = existing.verified
+            self.store.save_contact(contact)
+            self._refresh_contacts()
+            for index in range(self.contact_list.count()):
+                item = self.contact_list.item(index)
+                if item.data(Qt.ItemDataRole.UserRole) == contact.id:
+                    self.contact_list.setCurrentItem(item)
+                    break
+            if self.bridge:
+                self.bridge.submit(self.bridge.engine.refresh_contacts())
+            self.notify("Собеседник добавлен. Передайте ему вашу карточку и сравните ключи.")
+
+    def verify_peer(self) -> None:
+        """Require an explicit out-of-band comparison before marking a key verified."""
+        if not self.peer:
+            return
+        contact = self.contacts[self.peer]
+        if VerifyDialog(self.identity.public_key, contact, self).exec():
+            contact.verified = True
+            self.store.save_contact(contact)
+            self._render_details()
+            self.notify("Отпечаток ключа собеседника подтверждён.")
+
+    def settings(self) -> None:
+        """Edit local network settings and make a public invitation available."""
+        dialog = SettingsDialog(self.store.settings(), self.identity.public_key, self)
+        if dialog.exec():
+            if self.bridge:
+                self.bridge.submit(self.bridge.engine.apply_settings(dialog.settings))
+            else:
+                self.store.save_settings(dialog.settings)
+            self.notify(
+                "Настройки сохранены. После смены адреса передайте собеседнику новую карточку."
+            )
+
+    def _composer_changed(self) -> None:
+        length = len(self.composer.toPlainText().strip())
+        self.send_button.setEnabled(bool(self.peer and 0 < length <= MAX_TEXT_SIZE))
+
+    def send_text(self) -> None:
+        """Hand text to the durable outbox; offline status never disables writing."""
+        text = self.composer.toPlainText().strip()
+        if not self.peer or not text:
+            return
+        if len(text) > MAX_TEXT_SIZE:
+            self.notify(f"Максимум {MAX_TEXT_SIZE} символов в одном сообщении.", error=True)
+            return
+        if self.bridge:
+            self.bridge.submit(self.bridge.engine.queue_text(self.peer, text))
+        else:
+            self.store.save_message(Message(self.peer, text=text))
+            self._event("changed", self.peer)
+            self.notify("Демонстрация: сообщение сохранено локально; сеть отключена.")
+        self.composer.clear()
+        self.drafts.pop(self.peer, None)
+
+    def attach_file(self) -> None:
+        """Choose an attachment; it is never executed or opened automatically."""
+        if not self.peer:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Отправить изображение или файл")
+        if path:
+            if self.bridge:
+                self.bridge.submit(self.bridge.engine.queue_file(self.peer, Path(path)))
+            else:
+                self.notify("В демонстрации передача файлов отключена.")
+
+    def save_attachment(self, message: Message) -> None:
+        """Decrypt an attachment only to the destination explicitly chosen by the user."""
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить расшифрованный файл", message.filename
+        )
+        if path:
+            try:
+                Path(path).write_bytes(self.store.read_blob(message.blob_id))
+                self.notify("Файл сохранён в выбранную папку.")
+            except (OSError, ValueError) as exc:
+                self.notify(f"Не удалось сохранить файл: {exc}", error=True)
+
+    def _focus_search(self) -> None:
+        if self.peer:
+            self.message_search.show()
+            self.message_search.setFocus()
+        else:
+            self.search.setFocus()
+
+    def _close_search(self) -> None:
+        self.message_search.clear()
+        self.message_search.hide()
+
+    def _focus_contacts(self) -> None:
+        self.search.setFocus()
+
+    def _toggle_details(self) -> None:
+        self.details_frame.setVisible(not self.details_frame.isVisible())
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Flush networking and history before closing the unlocked profile."""
+        if self.bridge:
+            self.bridge.stop()
+        self.store.close()
+        event.accept()

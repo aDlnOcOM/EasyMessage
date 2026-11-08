@@ -1,0 +1,317 @@
+"""Profile, invitation, key-verification and transport dialogs."""
+
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSpinBox,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from easymessage.crypto import Identity
+from easymessage.models import Contact, NetworkSettings, fingerprint
+from easymessage.ui.theme import icon
+
+
+def label(text: str, name: str = "", wrap: bool = False) -> QLabel:
+    """Create plain-text labels so remote names cannot inject rich text."""
+    result = QLabel(text)
+    result.setTextFormat(Qt.TextFormat.PlainText)
+    result.setObjectName(name)
+    result.setWordWrap(wrap)
+    return result
+
+
+class ProfileDialog(QDialog):
+    """Create or unlock an encrypted local profile without a server account."""
+
+    def __init__(self, folder: Path) -> None:
+        super().__init__()
+        self.folder = folder
+        self.identity: Identity | None = None
+        self.is_new = not (folder / "identity.json").exists()
+        self.setWindowTitle("EasyMessage · локальный профиль")
+        self.setFixedWidth(470)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(36, 36, 36, 32)
+        layout.setSpacing(18)
+        layout.addWidget(label("EASYMESSAGE  /  PRIVATE BY DESIGN", "Eyebrow"))
+        layout.addWidget(
+            label("Ваше личное пространство" if self.is_new else "С возвращением", "Title")
+        )
+        layout.addWidget(
+            label(
+                "Без регистрации и номера телефона. Пароль защищает ключи, "
+                "историю и файлы на этом устройстве."
+                if self.is_new
+                else "Введите пароль, чтобы открыть ключи и локальную историю.",
+                "Muted",
+                True,
+            )
+        )
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.setPlaceholderText("Пароль · не менее 10 символов")
+        self.password.setMaxLength(1024)
+        layout.addWidget(self.password)
+        self.confirm = QLineEdit()
+        self.confirm.setEchoMode(QLineEdit.EchoMode.Password)
+        self.confirm.setPlaceholderText("Повторите пароль")
+        self.confirm.setMaxLength(1024)
+        if self.is_new:
+            layout.addWidget(self.confirm)
+            layout.addWidget(
+                label("Пароль нельзя сбросить. Сохраните его в надёжном месте.", "Muted", True)
+            )
+        self.error = label("", "Error", True)
+        self.error.hide()
+        layout.addWidget(self.error)
+        button = QPushButton("Создать профиль" if self.is_new else "Открыть мессенджер")
+        button.setObjectName("Primary")
+        button.clicked.connect(self.unlock)
+        self.password.returnPressed.connect(self.unlock)
+        self.confirm.returnPressed.connect(self.unlock)
+        layout.addWidget(button)
+        layout.addWidget(label("Ключи остаются у вас. Всегда.", "Muted"))
+
+    def unlock(self) -> None:
+        """Authenticate the vault before allowing access to any history."""
+        try:
+            password = self.password.text()
+            if self.is_new and password != self.confirm.text():
+                raise ValueError("Пароли не совпадают")
+            self.identity = (
+                Identity.create(self.folder, password)
+                if self.is_new
+                else Identity.unlock(self.folder, password)
+            )
+            self.password.clear()
+            self.confirm.clear()
+            self.accept()
+        except (ValueError, OSError) as exc:
+            self.error.setText(str(exc))
+            self.error.show()
+
+
+class ContactDialog(QDialog):
+    """Import a public card received via an independently trusted channel."""
+
+    def __init__(self, own_key: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.own_key = own_key
+        self.contact: Contact | None = None
+        self.setWindowTitle("Добавить собеседника")
+        self.resize(520, 390)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 28, 28, 28)
+        layout.setSpacing(16)
+        layout.addWidget(label("Новый собеседник", "Title"))
+        layout.addWidget(
+            label(
+                "Попросите собеседника скопировать свою карточку в EasyMessage и передать её вам. "
+                "Для соединения оба участника должны добавить карточки друг друга.",
+                "Muted",
+                True,
+            )
+        )
+        self.card = QTextEdit()
+        self.card.setPlaceholderText("easymessage:…")
+        self.card.setAcceptRichText(False)
+        layout.addWidget(self.card)
+        self.error = label("", "Error", True)
+        self.error.hide()
+        layout.addWidget(self.error)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
+        add = buttons.addButton("Добавить собеседника", QDialogButtonBox.ButtonRole.AcceptRole)
+        add.setObjectName("Primary")
+        add.clicked.connect(self.import_card)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def import_card(self) -> None:
+        """Validate an invitation without inheriting its claimed verification state."""
+        try:
+            self.contact = Contact.parse_card(self.card.toPlainText())
+            if self.contact.id == self.own_key:
+                raise ValueError("Это ваша карточка. Нужна карточка собеседника.")
+            self.accept()
+        except (ValueError, TypeError, AttributeError) as exc:
+            self.error.setText(str(exc))
+            self.error.show()
+
+
+class VerifyDialog(QDialog):
+    """Explicit out-of-band comparison of full pinned identity fingerprints."""
+
+    def __init__(self, own_key: str, contact: Contact, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Проверка ключей")
+        self.resize(540, 410)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 28, 28, 28)
+        layout.setSpacing(16)
+        layout.addWidget(label("Убедитесь, что это вы", "Title"))
+        layout.addWidget(
+            label(
+                "Сравните оба отпечатка при личной встрече или по другому доверенному каналу. "
+                "Подтверждайте только полное совпадение всех групп.",
+                "Muted",
+                True,
+            )
+        )
+        for title, key in [("ВАШ КЛЮЧ", own_key), (f"КЛЮЧ: {contact.name}", contact.public_key)]:
+            layout.addWidget(label(title, "Eyebrow"))
+            groups = fingerprint(key).split()
+            value = label(" ".join(groups[:8]) + "\n" + " ".join(groups[8:]))
+            value.setStyleSheet(
+                "font-family: Consolas; font-size: 15px; color: #c4e6ab; "
+                "padding: 12px; background: #1d2c21; border-radius: 9px;"
+            )
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            layout.addWidget(value)
+        self.confirm = QCheckBox("Я сравнил(а) оба отпечатка. Они полностью совпадают.")
+        layout.addWidget(self.confirm)
+        button = QPushButton("Подтвердить ключ собеседника")
+        button.setObjectName("Primary")
+        button.setEnabled(False)
+        self.confirm.toggled.connect(button.setEnabled)
+        button.clicked.connect(self.accept)
+        layout.addWidget(button)
+
+
+class SettingsDialog(QDialog):
+    """Expose honest transport configuration; Tor is never presented as bundled."""
+
+    def __init__(
+        self, settings: NetworkSettings, own_key: str, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.settings = replace(settings)
+        self.own_key = own_key
+        self.fields: dict[str, QLineEdit | QSpinBox] = {}
+        self.setWindowTitle("Профиль и соединение")
+        self.resize(580, 690)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(12)
+        layout.addWidget(label("Ваш профиль и соединение", "Title"))
+        group = QGroupBox("Прямое соединение")
+        form = QFormLayout(group)
+        form.setSpacing(10)
+        for key, title in [
+            ("name", "Ваше имя"),
+            ("bind_host", "Слушать на адресе"),
+            ("port", "TCP-порт"),
+            ("advertised_host", "Адрес в вашей карточке"),
+        ]:
+            self._field(form, settings, key, title)
+        self.fields["advertised_host"].setToolTip(
+            "Локальный IP для одной сети; внешний IP/имя и проброс порта — для интернета."
+        )
+        layout.addWidget(group)
+        tor = QGroupBox("Резервный транспорт Tor")
+        tor_form = QFormLayout(tor)
+        self.tor_enabled = QCheckBox("Использовать Tor при недоступности прямого P2P")
+        self.tor_enabled.setChecked(settings.tor_enabled)
+        tor_form.addRow(self.tor_enabled)
+        self.tor_only = QCheckBox("Только Tor · не раскрывать IP собеседнику напрямую")
+        self.tor_only.setChecked(settings.tor_only)
+        tor_form.addRow(self.tor_only)
+        for key, title in [
+            ("socks_host", "SOCKS5-адрес"),
+            ("socks_port", "SOCKS5-порт"),
+            ("onion_host", "Ваш .onion v3"),
+            ("onion_port", "Порт onion-сервиса"),
+        ]:
+            self._field(tor_form, settings, key, title)
+        layout.addWidget(tor)
+        layout.addWidget(
+            label(
+                "Tor запускается отдельно. Настройте onion-сервис "
+                "на локальный TCP-порт приложения. "
+                "Карточку нужно передать заново после изменения адресов. Режим «Только Tor» "
+                "ограничивает исходящие подключения; для входящих слушайте 127.0.0.1.",
+                "Muted",
+                True,
+            )
+        )
+        self.error = label("", "Error", True)
+        self.error.hide()
+        layout.addWidget(self.error)
+        row = QHBoxLayout()
+        copy = QPushButton("Скопировать мою карточку")
+        copy.setIcon(icon("copy"))
+        copy.setObjectName("Outline")
+        copy.clicked.connect(self.copy_card)
+        row.addWidget(copy)
+        row.addStretch()
+        save = QPushButton("Сохранить")
+        save.setObjectName("Primary")
+        save.clicked.connect(self.save)
+        row.addWidget(save)
+        layout.addLayout(row)
+
+    def _field(self, form: QFormLayout, settings: NetworkSettings, key: str, title: str) -> None:
+        value = getattr(settings, key)
+        field: QLineEdit | QSpinBox
+        if isinstance(value, int):
+            field = QSpinBox()
+            field.setRange(1, 65535)
+            field.setValue(value)
+        else:
+            field = QLineEdit(str(value))
+            field.setMaxLength(253)
+        self.fields[key] = field
+        form.addRow(title, field)
+
+    def collect(self) -> NetworkSettings:
+        """Validate edited values before saving or exporting an invitation."""
+        values: dict[str, Any] = {
+            key: field.value() if isinstance(field, QSpinBox) else field.text().strip()
+            for key, field in self.fields.items()
+        }
+        result = replace(
+            self.settings,
+            **values,
+            tor_enabled=self.tor_enabled.isChecked(),
+            tor_only=self.tor_only.isChecked(),
+        )
+        result.validate()
+        return result
+
+    def copy_card(self) -> None:
+        """Export the exact currently edited public connection information."""
+        try:
+            settings = self.collect()
+            from easymessage.app import own_contact
+
+            QApplication.clipboard().setText(own_contact(self.own_key, settings).card())
+            self.error.setText("Карточка скопирована. Сохраните настройки перед подключением.")
+            self.error.show()
+        except ValueError as exc:
+            self.error.setText(str(exc))
+            self.error.show()
+
+    def save(self) -> None:
+        """Accept only a complete valid configuration."""
+        try:
+            self.settings = self.collect()
+            self.accept()
+        except ValueError as exc:
+            self.error.setText(str(exc))
+            self.error.show()
