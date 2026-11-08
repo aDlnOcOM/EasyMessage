@@ -11,7 +11,7 @@ from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from nacl.signing import SigningKey
@@ -693,3 +693,92 @@ def test_audio_rate_and_device_format_conversion(app: QApplication) -> None:
     fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
     recovered = unpack_device(pack_device(source, fmt), fmt)
     assert np.max(np.abs(recovered - source)) < 0.0001
+
+
+def test_call_start_accepts_success_enums_returned_by_real_qt(
+    window: MainWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QAudioSource
+
+    import easymessage.ui.audio_runtime as hardware
+
+    fmt = QAudioFormat()
+    fmt.setSampleRate(48000)
+    fmt.setChannelCount(1)
+    fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+    # Constructors do not open hardware. Read the actual binding's enum types;
+    # old QAudio constants have the same values but compare unequal in Qt 6.12.
+    real_sink, real_source = QAudioSink(fmt, window), QAudioSource(fmt, window)
+    sink, source = Mock(spec=QAudioSink), Mock(spec=QAudioSource)
+    sink.error.return_value = real_sink.error()
+    source.error.return_value = real_source.error()
+    output_io, input_io = QBuffer(window), QBuffer(window)
+    output_io.open(QIODevice.OpenModeFlag.ReadWrite)
+    input_io.open(QIODevice.OpenModeFlag.ReadWrite)
+    sink.start.return_value, source.start.return_value = output_io, input_io
+    monkeypatch.setattr(hardware, "select_device", lambda *args, **kwargs: object())
+    monkeypatch.setattr(window.audio, "_format", lambda _: fmt)
+    monkeypatch.setattr(hardware, "QAudioSink", lambda *args: sink)
+    monkeypatch.setattr(hardware, "QAudioSource", lambda *args: source)
+    window.audio.start("call")
+    assert window.audio.mode == "call"
+    assert window.audio.output_io is output_io and window.audio.input_io is input_io
+    assert window.audio.codec is not None
+    window.audio.stop()
+    sink.stop.assert_called_once()
+    source.stop.assert_called_once()
+
+
+def test_real_qt_device_error_releases_call_capture_and_playback(window: MainWindow) -> None:
+    from PySide6.QtMultimedia import QAudioSink, QAudioSource, QtAudio
+
+    class States(QObject):
+        changed = Signal(object)
+
+    sink, source = Mock(spec=QAudioSink), Mock(spec=QAudioSource)
+    sink.error.return_value = QtAudio.Error.IOError
+    sink.state.return_value = QtAudio.State.StoppedState
+    source.error.return_value = QtAudio.Error.NoError
+    source.state.return_value = QtAudio.State.ActiveState
+    window.audio.sink, window.audio.source = sink, source
+    window.audio.mode = "call"
+    faults: list[str] = []
+    window.audio.fault.connect(faults.append)
+    # PySide cannot emit the native QAudio::State alias from Python. Exercise
+    # delivery to the zero-argument Qt slot with the actual QtAudio state value.
+    signal_source = States(window)
+    signal_source.changed.connect(window.audio._device_state)
+    signal_source.changed.emit(QtAudio.State.StoppedState)
+    assert window.audio.mode == "idle"
+    assert window.audio.sink is None and window.audio.source is None
+    sink.stop.assert_called_once()
+    source.stop.assert_called_once()
+    assert len(faults) == 1
+
+
+def test_output_open_failure_does_not_start_call_microphone(
+    window: MainWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QtAudio
+
+    import easymessage.ui.audio_runtime as hardware
+
+    sink = Mock(spec=QAudioSink)
+    sink.error.return_value = QtAudio.Error.OpenError
+    sink.start.return_value = None
+    fmt = QAudioFormat()
+    fmt.setSampleRate(48000)
+    fmt.setChannelCount(1)
+    fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+    monkeypatch.setattr(window.audio, "check_devices", lambda: None)
+    monkeypatch.setattr(hardware, "select_device", lambda *args, **kwargs: object())
+    monkeypatch.setattr(window.audio, "_format", lambda _: fmt)
+    monkeypatch.setattr(hardware, "QAudioSink", lambda *args: sink)
+    capture = Mock()
+    monkeypatch.setattr(window.audio, "_open_input", capture)
+    with pytest.raises(ValueError, match="воспроизведения"):
+        window.audio.start("call")
+    capture.assert_not_called()
+    assert window.audio.mode == "idle" and window.audio.sink is None
+    sink.stop.assert_called_once()

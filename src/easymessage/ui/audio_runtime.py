@@ -6,14 +6,14 @@ from dataclasses import replace
 
 import numpy as np
 from numpy.typing import NDArray
-from PySide6.QtCore import QEvent, QIODevice, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QIODevice, QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtMultimedia import (
-    QAudio,
     QAudioDevice,
     QAudioFormat,
     QAudioSink,
     QAudioSource,
     QMediaDevices,
+    QtAudio,
 )
 from PySide6.QtWidgets import QApplication
 
@@ -211,7 +211,7 @@ class AudioRuntime(QObject):
         self.source.setBufferSize(self.input_format.bytesForDuration(100_000))
         self.source.stateChanged.connect(self._device_state)
         self.input_io = self.source.start()
-        if self.input_io is None or self.source.error() != QAudio.Error.NoError:
+        if self.input_io is None or self.source.error() != QtAudio.Error.NoError:
             raise ValueError(
                 "Микрофон недоступен. Проверьте разрешения Windows и выбранное устройство."
             )
@@ -226,7 +226,7 @@ class AudioRuntime(QObject):
         self.sink.setVolume(0 if self.deafened else self.settings.output_volume / 100)
         self.sink.stateChanged.connect(self._device_state)
         self.output_io = self.sink.start()
-        if self.output_io is None or self.sink.error() != QAudio.Error.NoError:
+        if self.output_io is None or self.sink.error() != QtAudio.Error.NoError:
             raise ValueError("Не удалось открыть устройство воспроизведения")
 
     @staticmethod
@@ -368,14 +368,13 @@ class AudioRuntime(QObject):
             self.stop()
             raise
 
-    def _device_state(self, state: QAudio.State) -> None:
-        if (
-            self.mode != "idle"
-            and state == QAudio.State.StoppedState
-            and any(
-                device and device.error() not in {QAudio.Error.NoError, QAudio.Error.UnderrunError}
-                for device in (self.source, self.sink)
-            )
+    @Slot()
+    def _device_state(self) -> None:
+        if self.mode != "idle" and any(
+            device
+            and device.state() == QtAudio.State.StoppedState
+            and device.error() not in {QtAudio.Error.NoError, QtAudio.Error.UnderrunError}
+            for device in (self.source, self.sink)
         ):
             self._fail("Аудиоустройство отключено или недоступно. Выберите другое в настройках.")
 
