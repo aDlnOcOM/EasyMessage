@@ -10,7 +10,7 @@ import secrets
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,7 @@ from easymessage.models import (
     Contact,
     Message,
     NetworkSettings,
+    PublicProfile,
     canonical,
 )
 from easymessage.storage import Store
@@ -55,6 +56,7 @@ class Link:
     cipher: SessionCipher
     route: str
     initiator: bool
+    supports_profile: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def send(self, payload: dict[str, Any]) -> None:
@@ -181,6 +183,7 @@ class Messenger:
                     self.identity,
                     {
                         "role": "reply",
+                        "capabilities": ["profile-v1"],
                         "ephemeral": ephemeral.public_key.encode().hex(),
                         "challenge": secrets.token_hex(32),
                         "hello_hash": hashlib.sha256(canonical(hello)).hexdigest(),
@@ -192,7 +195,15 @@ class Messenger:
                 )
                 del ephemeral
                 # TCP does not identify whether Tor forwarded an inbound connection.
-                link = Link(peer, reader, writer, cipher, "Входящее P2P", False)
+                link = Link(
+                    peer,
+                    reader,
+                    writer,
+                    cipher,
+                    "Входящее P2P",
+                    False,
+                    supports_profile="profile-v1" in hello.get("capabilities", []),
+                )
                 await link.send({"type": "ready"})
                 if cipher.decrypt(await read_frame(reader, HANDSHAKE_LIMIT)) != {"type": "ready"}:
                     raise ValueError("Нет подтверждения ключа сессии")
@@ -217,6 +228,7 @@ class Messenger:
                     self.identity,
                     {
                         "role": "hello",
+                        "capabilities": ["profile-v1"],
                         "recipient": contact.public_key,
                         "ephemeral": ephemeral.public_key.encode().hex(),
                         "challenge": secrets.token_hex(32),
@@ -235,7 +247,13 @@ class Messenger:
                 )
                 del ephemeral
                 link = Link(
-                    contact.id, reader, writer, cipher, "Tor" if tor else "Прямое P2P", True
+                    contact.id,
+                    reader,
+                    writer,
+                    cipher,
+                    "Tor" if tor else "Прямое P2P",
+                    True,
+                    supports_profile="profile-v1" in reply.get("capabilities", []),
                 )
                 await link.send({"type": "ready"})
                 if cipher.decrypt(await read_frame(reader, HANDSHAKE_LIMIT)) != {"type": "ready"}:
@@ -291,6 +309,10 @@ class Messenger:
                 kind = payload.get("type")
                 if kind == "message":
                     await self._receive(link, payload)
+                elif kind == "profile" and link.supports_profile:
+                    profile = PublicProfile.from_dict(payload["profile"])
+                    await asyncio.to_thread(self.store.update_peer_profile, link.peer, profile)
+                    self.emit("profile", link.peer)
                 elif kind == "ack":
                     if await asyncio.to_thread(
                         self.store.acknowledge, link.peer, str(payload["id"])
@@ -311,8 +333,16 @@ class Messenger:
     async def _send_loop(self, link: Link) -> None:
         sent: dict[str, float] = {}
         last_ping = 0.0
+        last_profile = b""
         try:
             while not self._stopping:
+                if link.supports_profile:
+                    local_profile = await asyncio.to_thread(self.store.profile)
+                    shared = asdict(local_profile.shared())
+                    digest = hashlib.sha256(canonical(shared)).digest()
+                    if digest != last_profile:
+                        await link.send({"type": "profile", "profile": shared})
+                        last_profile = digest
                 pending = await asyncio.to_thread(self.store.pending, link.peer)
                 for message in pending:
                     if time.monotonic() - sent.get(message.id, -100) < 12:

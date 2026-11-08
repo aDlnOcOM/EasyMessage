@@ -23,9 +23,18 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from easymessage.crypto import Identity
-from easymessage.models import Contact, Endpoint, Message, NetworkSettings
+from easymessage.models import (
+    Contact,
+    Endpoint,
+    LocalProfile,
+    Message,
+    NetworkSettings,
+    PublicProfile,
+)
 from easymessage.storage import Store
 from easymessage.ui.dialogs import ProfileDialog
+from easymessage.ui.profile_editor import ProfileEditor
+from easymessage.ui.profile_widgets import normalize_avatar
 from easymessage.ui.theme import STYLESHEET
 from easymessage.ui.window import MainWindow
 
@@ -46,12 +55,29 @@ def own_contact(public_key: str, settings: NetworkSettings) -> Contact:
 
 def seed_demo(store: Store) -> None:
     """Populate a disposable, network-disabled preview with clearly fictional content."""
+    demo_avatar = normalize_avatar(QImage.fromData(_demo_landscape()))
+    store.save_profile(
+        LocalProfile(
+            public=PublicProfile(
+                name="Алексей",
+                about="Создаю простые вещи. Ценю приватность и хорошие разговоры.",
+                avatar=demo_avatar,
+            )
+        )
+    )
     contacts = [
         Contact(
             SigningKey.generate().verify_key.encode().hex(),
             "Александра Морозова",
             Endpoint("192.168.1.24", 45820),
             verified=True,
+            profile=PublicProfile(
+                name="Александра Морозова",
+                about="Прогулки, маленькие путешествия и разговоры без спешки.",
+                avatar=demo_avatar,
+                color="#c3a2ee",
+                cover="waves",
+            ),
         ),
         Contact(
             SigningKey.generate().verify_key.encode().hex(),
@@ -182,11 +208,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--empty", action="store_true", help="Пустой демонстрационный профиль")
     parser.add_argument(
+        "--preview-profile", choices=("profile", "appearance"), help="Редактор профиля в демо"
+    )
+    parser.add_argument(
         "--screenshot", type=Path, help="Сохранить скриншот демо и завершить работу"
     )
     args = parser.parse_args(argv)
     if args.screenshot and not args.demo:
         parser.error("--screenshot требует --demo, чтобы не захватить личную переписку")
+    if args.preview_profile and not args.demo:
+        parser.error("--preview-profile требует --demo")
     logging.basicConfig(
         level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
@@ -224,17 +255,29 @@ def main(argv: list[str] | None = None) -> int:
         identity = dialog.identity
     try:
         store = Store(folder, identity.storage_key)
+        if not temporary and dialog.is_new:
+            store.save_profile(LocalProfile(public=PublicProfile(name=dialog.display_name)))
         if temporary and not args.empty:
             seed_demo(store)
         window = MainWindow(identity, store, demo=args.demo)
         window.show()
         if args.demo and not args.empty:
             window.contact_list.setCurrentRow(0)
+        preview: ProfileEditor | None = None
+        if args.preview_profile:
+            preview = ProfileEditor(store.profile(), identity.public_key, window)
+            if args.preview_profile == "appearance":
+                preview.tabs.setCurrentIndex(1)
+            preview.show()
+            preview.finished.connect(
+                lambda result: window.save_profile(preview.profile) if result and preview else None
+            )
         if args.screenshot:
 
             def capture() -> None:
                 args.screenshot.parent.mkdir(parents=True, exist_ok=True)
-                if not window.grab().save(str(args.screenshot)):
+                target = preview or window
+                if not target.grab().save(str(args.screenshot)):
                     logger.error("Failed to save preview screenshot")
                     app.exit(1)
                 window.close()

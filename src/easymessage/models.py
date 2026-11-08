@@ -4,14 +4,166 @@ import base64
 import hashlib
 import json
 import re
+import struct
 import time
 import uuid
+import zlib
 from dataclasses import asdict, dataclass, field
 from typing import Any, Self
 
 MAX_FILE_SIZE = 8 * 1024 * 1024
 MAX_TEXT_SIZE = 32_000
 ONION_RE = re.compile(r"^[a-z2-7]{56}\.onion$")
+MAX_AVATAR_BYTES = 192 * 1024
+MAX_ABOUT_LENGTH = 240
+
+
+def validate_color(value: str) -> None:
+    """Accept only literal RGB colors, never stylesheet fragments."""
+    if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        raise ValueError("Цвет должен быть задан в формате #RRGGBB")
+
+
+def validate_avatar(value: str) -> None:
+    """Bound PNG avatar size and dimensions before any image decoder sees it."""
+    if not isinstance(value, str) or len(value) > (MAX_AVATAR_BYTES + 2) // 3 * 4:
+        raise ValueError("Аватар слишком большой")
+    if not value:
+        return
+    try:
+        data = base64.b64decode(value, validate=True)
+    except ValueError as exc:
+        raise ValueError("Повреждённый аватар") from exc
+    if len(data) > MAX_AVATAR_BYTES or len(data) < 33:
+        raise ValueError("Недопустимый размер аватара")
+    if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        raise ValueError("Аватар должен быть PNG-изображением")
+    width, height = struct.unpack("!II", data[16:24])
+    if not 1 <= width == height <= 256:
+        raise ValueError("Аватар должен быть квадратным, не более 256×256")
+    if data[24] != 8 or data[25] not in {2, 6} or data[26:29] != b"\x00\x00\x00":
+        raise ValueError("Нужен нормализованный PNG-аватар без чересстрочной развёртки")
+    offset, compressed, ended = 8, bytearray(), False
+    while offset + 12 <= len(data):
+        length = struct.unpack("!I", data[offset : offset + 4])[0]
+        end = offset + 12 + length
+        if end > len(data):
+            raise ValueError("PNG-аватар обрезан")
+        tag = data[offset + 4 : offset + 8]
+        chunk = data[offset + 8 : end - 4]
+        checksum = struct.unpack("!I", data[end - 4 : end])[0]
+        if zlib.crc32(tag + chunk) != checksum:
+            raise ValueError("PNG-аватар повреждён")
+        if tag not in {b"IHDR", b"IDAT", b"IEND", b"pHYs", b"sRGB", b"gAMA", b"cHRM"}:
+            raise ValueError("В PNG-аватаре есть неподдерживаемые данные")
+        if tag == b"IHDR" and (offset != 8 or length != 13):
+            raise ValueError("Некорректный заголовок PNG-аватара")
+        if tag == b"IDAT":
+            compressed.extend(chunk)
+        if tag == b"IEND":
+            if length or end != len(data):
+                raise ValueError("Некорректное завершение PNG-аватара")
+            ended = True
+            break
+        offset = end
+    if not ended or not compressed:
+        raise ValueError("PNG-аватар обрезан")
+    expected = height * (1 + width * (4 if data[25] == 6 else 3))
+    try:
+        decoder = zlib.decompressobj()
+        pixels = decoder.decompress(compressed, expected + 1)
+    except zlib.error as exc:
+        raise ValueError("Повреждённые данные PNG-аватара") from exc
+    if len(pixels) != expected or not decoder.eof or decoder.unused_data:
+        raise ValueError("Недопустимый объём данных PNG-аватара")
+
+
+@dataclass
+class PublicProfile:
+    """Small public card sent only inside an authenticated encrypted session."""
+
+    name: str = "Я"
+    about: str = ""
+    avatar: str = ""
+    color: str = "#b4df93"
+    cover: str = "orbits"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not 1 <= len(self.name.strip()) <= 80:
+            raise ValueError("Имя должно содержать от 1 до 80 символов")
+        if not isinstance(self.about, str) or len(self.about) > MAX_ABOUT_LENGTH:
+            raise ValueError(f"Описание должно быть не длиннее {MAX_ABOUT_LENGTH} символов")
+        if any(ord(c) < 32 and c not in "\n\t" for c in self.name + self.about):
+            raise ValueError("В профиле есть недопустимые управляющие символы")
+        self.name = self.name.strip()
+        validate_color(self.color)
+        validate_avatar(self.avatar)
+        if self.cover not in {"orbits", "waves", "grid", "solid"}:
+            raise ValueError("Неизвестный стиль обложки")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Self:
+        """Parse just the allowed public fields of a remote profile."""
+        if not isinstance(data, dict):
+            raise ValueError("Некорректный профиль")
+        try:
+            return cls(
+                **{
+                    key: data[key]
+                    for key in ("name", "about", "avatar", "color", "cover")
+                    if key in data
+                }
+            )
+        except TypeError as exc:
+            raise ValueError("Некорректный профиль") from exc
+
+
+@dataclass
+class Appearance:
+    """Device-local customization, never included in public cards or frames."""
+
+    theme: str = "forest"
+    accent: str = "#b4df93"
+    font_size: int = 14
+    compact: bool = False
+    bubble_style: str = "rounded"
+
+    def __post_init__(self) -> None:
+        validate_color(self.accent)
+        if self.theme not in {"forest", "midnight", "graphite"}:
+            raise ValueError("Неизвестная тема")
+        if type(self.font_size) is not int or not 12 <= self.font_size <= 18:
+            raise ValueError("Размер текста должен быть от 12 до 18")
+        if type(self.compact) is not bool:
+            raise ValueError("Некорректная настройка компактности")
+        if self.bubble_style not in {"rounded", "soft", "square"}:
+            raise ValueError("Неизвестный стиль сообщений")
+
+
+@dataclass
+class LocalProfile:
+    """Encrypted local profile, public identity presentation and private preferences."""
+
+    public: PublicProfile = field(default_factory=PublicProfile)
+    appearance: Appearance = field(default_factory=Appearance)
+    share_details: bool = True
+
+    def __post_init__(self) -> None:
+        if type(self.share_details) is not bool:
+            raise ValueError("Некорректная настройка видимости профиля")
+
+    def shared(self) -> PublicProfile:
+        """Return only fields allowed by the user's explicit visibility preference."""
+        return self.public if self.share_details else PublicProfile(name=self.public.name)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Self:
+        """Load profile preferences while keeping old profiles usable without migration."""
+        return cls(
+            public=PublicProfile.from_dict(data.get("public", {})),
+            appearance=Appearance(**data.get("appearance", {})),
+            share_details=data.get("share_details", True),
+        )
 
 
 def canonical(value: Any) -> bytes:
@@ -57,6 +209,7 @@ class Contact:
     direct: Endpoint | None = None
     tor: Endpoint | None = None
     verified: bool = False
+    profile: PublicProfile | None = None
 
     def __post_init__(self) -> None:
         if len(self.public_key) != 64:
@@ -79,6 +232,7 @@ class Contact:
         """Export a public invitation without private keys or verification state."""
         data = asdict(self)
         data.pop("verified")
+        data.pop("profile")
         data["version"] = 1
         return "easymessage:" + base64.urlsafe_b64encode(canonical(data)).decode().rstrip("=")
 
@@ -91,6 +245,7 @@ class Contact:
             direct=Endpoint(**data["direct"]) if data.get("direct") else None,
             tor=Endpoint(**data["tor"]) if data.get("tor") else None,
             verified=bool(data.get("verified", False)),
+            profile=PublicProfile.from_dict(data["profile"]) if data.get("profile") else None,
         )
 
     @classmethod
@@ -108,6 +263,7 @@ class Contact:
             if data.get("version") != 1:
                 raise ValueError("Неподдерживаемая версия карточки")
             data["verified"] = False
+            data.pop("profile", None)
             return cls.from_dict(data)
         except (TypeError, KeyError, UnicodeError, json.JSONDecodeError) as exc:
             raise ValueError("Карточка повреждена") from exc

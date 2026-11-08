@@ -1,6 +1,6 @@
 """Three-pane, keyboard-friendly messenger window with real domain actions."""
 
-import hashlib
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -9,6 +9,7 @@ from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
+    QIcon,
     QKeyEvent,
     QKeySequence,
     QPainter,
@@ -35,18 +36,22 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from easymessage import __version__
 from easymessage.crypto import Identity
-from easymessage.models import MAX_TEXT_SIZE, Contact, Message, fingerprint
+from easymessage.models import MAX_TEXT_SIZE, Contact, LocalProfile, Message, fingerprint
 from easymessage.storage import Store
 from easymessage.ui.bridge import Bridge
 from easymessage.ui.dialogs import ContactDialog, SettingsDialog, VerifyDialog, label
-from easymessage.ui.theme import icon
+from easymessage.ui.profile_editor import ProfileEditor
+from easymessage.ui.profile_widgets import AvatarLabel, ProfileCard, avatar_pixmap
+from easymessage.ui.theme import contrast_text, icon, stylesheet
 
 
 def button(name: str, tooltip: str, callback: Any, primary: bool = False) -> QPushButton:
     """Create an accessible icon action with a visible keyboard focus target."""
     result = QPushButton()
     result.setIcon(icon(name, "#172015" if primary else "#a4b8a9"))
+    result.setProperty("icon_name", name)
     result.setIconSize(QSize(21, 21))
     result.setToolTip(tooltip)
     result.setAccessibleName(tooltip)
@@ -55,22 +60,6 @@ def button(name: str, tooltip: str, callback: Any, primary: bool = False) -> QPu
     result.clicked.connect(callback)
     if primary:
         result.setObjectName("Primary")
-    return result
-
-
-def avatar(name: str, key: str, size: int = 44) -> QLabel:
-    """Create a local, deterministic avatar without requesting a remote image."""
-    colors = [("#3f5541", "#c2ddb4"), ("#4d4b3e", "#e7dbad"), ("#3b4e50", "#c2dadd")]
-    background, foreground = colors[hashlib.sha256(key.encode()).digest()[0] % len(colors)]
-    parts = name.split()
-    initials = "".join(p[0] for p in parts[:2]).upper()
-    result = label(initials)
-    result.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    result.setFixedSize(size, size)
-    result.setStyleSheet(
-        f"background: {background}; color: {foreground}; border-radius: {size // 2}px;"
-        f"font-size: {size // 3}px; font-weight: 600;"
-    )
     return result
 
 
@@ -141,6 +130,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.identity = identity
         self.store = store
+        self.local_profile = store.profile()
         self.demo = demo
         self.peer: str | None = None
         self.contacts: dict[str, Contact] = {}
@@ -163,6 +153,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._center(), 1)
         layout.addWidget(self._details())
         self._refresh_contacts()
+        self.apply_appearance()
         if demo:
             self.status_label.setText("Демонстрация · сеть отключена")
             self.status_label.setStyleSheet("color: #d3c99b; font-size: 11px;")
@@ -174,6 +165,7 @@ class MainWindow(QMainWindow):
             ("Ctrl+N", self.add_contact),
             ("Ctrl+F", self._focus_search),
             ("Ctrl+,", self.settings),
+            ("Ctrl+P", self.edit_profile),
             ("Ctrl+L", self.close),
         ]:
             QShortcut(QKeySequence(shortcut), self).activated.connect(callback)
@@ -185,7 +177,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(frame)
         layout.setContentsMargins(13, 24, 13, 22)
         layout.setSpacing(16)
-        brand = label("e")
+        brand = self.brand = label("e")
         brand.setFixedSize(48, 48)
         brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
         brand.setStyleSheet(
@@ -206,7 +198,7 @@ class MainWindow(QMainWindow):
         )
         layout.addStretch()
         layout.addWidget(
-            button("settings", "Настройки · Ctrl+,", self.settings),
+            button("settings", "Соединение · Ctrl+,", self.settings),
             0,
             Qt.AlignmentFlag.AlignHCenter,
         )
@@ -215,9 +207,13 @@ class MainWindow(QMainWindow):
             0,
             Qt.AlignmentFlag.AlignHCenter,
         )
-        profile = avatar(self.store.settings().name, self.identity.public_key, 36)
-        profile.setToolTip("Локальный профиль · без аккаунта")
-        layout.addWidget(profile, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.profile_button = QPushButton()
+        self.profile_button.setFixedSize(48, 48)
+        self.profile_button.setIconSize(QSize(36, 36))
+        self.profile_button.setToolTip("Мой профиль · Ctrl+P")
+        self.profile_button.setAccessibleName("Открыть мой профиль")
+        self.profile_button.clicked.connect(self.edit_profile)
+        layout.addWidget(self.profile_button, 0, Qt.AlignmentFlag.AlignHCenter)
         return frame
 
     def _sidebar(self) -> QFrame:
@@ -262,13 +258,14 @@ class MainWindow(QMainWindow):
         foot.setSpacing(12)
         add = QPushButton("  Новый диалог")
         add.setIcon(icon("plus", "#172015"))
+        add.setProperty("icon_name", "plus")
         add.setObjectName("Primary")
         add.clicked.connect(self.add_contact)
         foot.addWidget(add)
         self.status_label = label("Запускаем локальный узел…", "Muted", True)
         self.status_label.setStyleSheet("font-size: 11px; color: #8d9e90;")
         foot.addWidget(self.status_label)
-        foot.addWidget(label("v0.1.0-alpha.1  ·  На вашем устройстве", "Eyebrow"))
+        foot.addWidget(label(f"v{__version__}  ·  На вашем устройстве", "Eyebrow"))
         layout.addWidget(bottom)
         return frame
 
@@ -282,7 +279,7 @@ class MainWindow(QMainWindow):
         header.setFixedHeight(94)
         head = QHBoxLayout(header)
         head.setContentsMargins(28, 16, 24, 16)
-        self.header_avatar = avatar("EM", "em", 44)
+        self.header_avatar = AvatarLabel("EM", "em", 44)
         head.addWidget(self.header_avatar)
         titles = QVBoxLayout()
         titles.setSpacing(4)
@@ -390,10 +387,18 @@ class MainWindow(QMainWindow):
         self.details_frame = QFrame()
         self.details_frame.setObjectName("Details")
         self.details_frame.setFixedWidth(266)
-        self.details_layout = QVBoxLayout(self.details_frame)
+        outer = QVBoxLayout(self.details_frame)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = QWidget()
+        self.details_layout = QVBoxLayout(body)
         self.details_layout.setContentsMargins(22, 28, 22, 22)
         self.details_layout.setSpacing(18)
         self._render_details()
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
         return self.details_frame
 
     def _render_details(self) -> None:
@@ -402,12 +407,17 @@ class MainWindow(QMainWindow):
         self.details_layout.addWidget(label("СВЕДЕНИЯ О ДИАЛОГЕ", "Eyebrow"))
         self.details_layout.addSpacing(12)
         if contact:
-            self.details_layout.addWidget(
-                avatar(contact.name, contact.id, 72), 0, Qt.AlignmentFlag.AlignHCenter
-            )
-            name = label(contact.name, "Title", True)
-            name.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.details_layout.addWidget(name)
+            if contact.profile:
+                self.details_layout.addWidget(
+                    ProfileCard(contact.profile, contact.id, compact=True)
+                )
+            else:
+                self.details_layout.addWidget(
+                    AvatarLabel(contact.name, contact.id, 72), 0, Qt.AlignmentFlag.AlignHCenter
+                )
+                name = label(contact.name, "Title", True)
+                name.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.details_layout.addWidget(name)
             status = label(
                 "Ключ проверен" if contact.verified else "Ключ ещё не проверен",
                 "Green" if contact.verified else "Muted",
@@ -492,12 +502,12 @@ class MainWindow(QMainWindow):
         for contact in contacts:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, contact.id)
-            item.setSizeHint(QSize(260, 88))
+            item.setSizeHint(QSize(260, 72 if self.local_profile.appearance.compact else 88))
             widget = QWidget()
             row = QHBoxLayout(widget)
             row.setContentsMargins(12, 13, 12, 13)
             row.setSpacing(11)
-            row.addWidget(avatar(contact.name, contact.id))
+            row.addWidget(AvatarLabel(contact.name, contact.id, profile=contact.profile))
             text = QVBoxLayout()
             text.setSpacing(7)
             name = label(contact.name)
@@ -560,7 +570,7 @@ class MainWindow(QMainWindow):
         self.unread[self.peer] = 0
         contact = self.contacts[self.peer]
         self.chat_name.setText(contact.name)
-        self.header_avatar.setText("".join(part[0] for part in contact.name.split()[:2]).upper())
+        self.header_avatar.set_profile(contact.name, contact.id, contact.profile)
         self.composer.setPlainText(self.drafts.get(self.peer, ""))
         self.composer_frame.setEnabled(True)
         self.stack.setCurrentIndex(1)
@@ -636,14 +646,15 @@ class MainWindow(QMainWindow):
     def _bubble(self, message: Message) -> QFrame:
         frame = QFrame()
         frame.setObjectName("BubbleOut" if message.outgoing else "BubbleIn")
-        frame.setMaximumWidth(465)
+        frame.setMaximumWidth(490)
         frame.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(15, 11, 15, 10)
+        spacing = 7 if self.local_profile.appearance.compact else 11
+        layout.setContentsMargins(15, spacing, 15, spacing)
         layout.setSpacing(8)
         if message.kind == "text":
             body = label(message.text, wrap=True)
-            body.setStyleSheet("font-size: 14px; line-height: 1.4;")
+            body.setObjectName("MessageBody")
             body.ensurePolished()
             body.setMinimumWidth(
                 min(360, max(160, body.fontMetrics().horizontalAdvance(message.text) + 4))
@@ -687,6 +698,11 @@ class MainWindow(QMainWindow):
     def _event(self, kind: str, data: Any) -> None:
         if kind == "error":
             self.notify(str(data), error=True)
+        elif kind == "profile":
+            self._refresh_contacts()
+            if data == self.peer:
+                self._refresh_peer_header()
+                self._render_details()
         elif kind == "listener":
             self.status_label.setText(
                 f"●  Локальный узел · порт {data['port']}"
@@ -725,6 +741,9 @@ class MainWindow(QMainWindow):
             existing = self.contacts.get(contact.id)
             if existing:
                 contact.verified = existing.verified
+                contact.profile = existing.profile
+                if contact.profile:
+                    contact.name = contact.profile.name
             self.store.save_contact(contact)
             self._refresh_contacts()
             for index in range(self.contact_list.count()):
@@ -758,6 +777,59 @@ class MainWindow(QMainWindow):
             self.notify(
                 "Настройки сохранены. После смены адреса передайте собеседнику новую карточку."
             )
+
+    def edit_profile(self) -> None:
+        """Open a staged editor from the avatar button without interrupting networking."""
+        dialog = ProfileEditor(self.store.profile(), self.identity.public_key, self)
+        if dialog.exec():
+            try:
+                self.save_profile(dialog.profile)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                self.notify(f"Не удалось сохранить профиль: {exc}", error=True)
+
+    def save_profile(self, profile: LocalProfile) -> None:
+        """Persist profile edits before updating views or making them eligible for sharing."""
+        self.store.save_profile(profile)
+        self.local_profile = self.store.profile()
+        self.apply_appearance()
+        self._refresh_contacts()
+        self._render_messages()
+        self.notify("Профиль сохранён. Оформление уже применено на этом устройстве.")
+
+    def apply_appearance(self) -> None:
+        """Apply local preferences and the current avatar without restarting the service."""
+        appearance = self.local_profile.appearance
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.setStyleSheet(stylesheet(appearance))
+        self.profile_button.setIcon(
+            QIcon(
+                avatar_pixmap(
+                    self.local_profile.public.name,
+                    self.identity.public_key,
+                    36,
+                    self.local_profile.public,
+                )
+            )
+        )
+        self.profile_button.setToolTip(f"{self.local_profile.public.name} · Мой профиль · Ctrl+P")
+        text_color = contrast_text(appearance.accent)
+        self.brand.setStyleSheet(
+            f"background: {appearance.accent}; color: {text_color}; border-radius: 15px; "
+            "font-size: 37px; font-weight: 600;"
+        )
+        for action in self.findChildren(QPushButton):
+            name = action.property("icon_name")
+            if action.objectName() == "Primary" and name:
+                action.setIcon(icon(str(name), text_color))
+        self.message_layout.setSpacing(8 if appearance.compact else 13)
+        self.composer.setFixedHeight(48 if appearance.compact else 58)
+
+    def _refresh_peer_header(self) -> None:
+        if self.peer and self.peer in self.contacts:
+            contact = self.contacts[self.peer]
+            self.chat_name.setText(contact.name)
+            self.header_avatar.set_profile(contact.name, contact.id, contact.profile)
 
     def _composer_changed(self) -> None:
         length = len(self.composer.toPlainText().strip())

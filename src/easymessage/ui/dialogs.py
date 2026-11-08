@@ -44,6 +44,7 @@ class ProfileDialog(QDialog):
         self.folder = folder
         self.identity: Identity | None = None
         self.is_new = not (folder / "identity.json").exists()
+        self.display_name = "Я"
         self.setWindowTitle("EasyMessage · локальный профиль")
         self.setFixedWidth(470)
         layout = QVBoxLayout(self)
@@ -63,6 +64,11 @@ class ProfileDialog(QDialog):
                 True,
             )
         )
+        self.name_input = QLineEdit()
+        self.name_input.setMaxLength(80)
+        self.name_input.setPlaceholderText("Ваше имя")
+        if self.is_new:
+            layout.addWidget(self.name_input)
         self.password = QLineEdit()
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         self.password.setPlaceholderText("Пароль · не менее 10 символов")
@@ -94,6 +100,10 @@ class ProfileDialog(QDialog):
             password = self.password.text()
             if self.is_new and password != self.confirm.text():
                 raise ValueError("Пароли не совпадают")
+            if self.is_new:
+                from easymessage.models import PublicProfile
+
+                self.display_name = PublicProfile(name=self.name_input.text()).name
             self.identity = (
                 Identity.create(self.folder, password)
                 if self.is_new
@@ -204,17 +214,16 @@ class SettingsDialog(QDialog):
         self.settings = replace(settings)
         self.own_key = own_key
         self.fields: dict[str, QLineEdit | QSpinBox] = {}
-        self.setWindowTitle("Профиль и соединение")
+        self.setWindowTitle("Настройки соединения")
         self.resize(580, 690)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(12)
-        layout.addWidget(label("Ваш профиль и соединение", "Title"))
+        layout.addWidget(label("Соединение", "Title"))
         group = QGroupBox("Прямое соединение")
         form = QFormLayout(group)
         form.setSpacing(10)
         for key, title in [
-            ("name", "Ваше имя"),
             ("bind_host", "Слушать на адресе"),
             ("port", "TCP-порт"),
             ("advertised_host", "Адрес в вашей карточке"),

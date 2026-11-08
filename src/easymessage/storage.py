@@ -4,13 +4,20 @@ import json
 import sqlite3
 import threading
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 from nacl.secret import SecretBox
 
-from easymessage.models import Contact, Message, NetworkSettings, canonical
+from easymessage.models import (
+    Contact,
+    LocalProfile,
+    Message,
+    NetworkSettings,
+    PublicProfile,
+    canonical,
+)
 
 
 class Store:
@@ -151,12 +158,44 @@ class Store:
     def settings(self) -> NetworkSettings:
         """Load profile network settings or use safe initial defaults."""
         rows = self._list("settings")
-        return NetworkSettings(**rows[0]) if rows else NetworkSettings()
+        settings = NetworkSettings(**rows[0]) if rows else NetworkSettings()
+        profiles = self._list("profile")
+        if profiles:
+            settings.name = LocalProfile.from_dict(profiles[0]).public.name
+        return settings
 
     def save_settings(self, settings: NetworkSettings) -> None:
         """Persist validated network settings encrypted at rest."""
         settings.validate()
-        self._put("settings", "network", asdict(settings))
+        with self._lock:
+            # A delayed transport save must never roll back newer profile edits.
+            profiles = self._list("profile")
+            if profiles:
+                settings = replace(settings, name=LocalProfile.from_dict(profiles[0]).public.name)
+            self._put("settings", "network", asdict(settings))
+
+    def profile(self) -> LocalProfile:
+        """Read preferences or migrate the legacy display name without changing keys."""
+        rows = self._list("profile")
+        if rows:
+            return LocalProfile.from_dict(rows[0])
+        settings = self._list("settings")
+        name = settings[0].get("name", "Я") if settings else "Я"
+        return LocalProfile(public=PublicProfile(name=name))
+
+    def save_profile(self, profile: LocalProfile) -> None:
+        """Validate and persist all preferences encrypted, without touching identity keys."""
+        validated = LocalProfile.from_dict(asdict(profile))
+        self._put("profile", "local", asdict(validated))
+
+    def update_peer_profile(self, peer: str, profile: PublicProfile) -> None:
+        """Update presentation for a pinned peer while preserving routes and trust."""
+        validated = PublicProfile.from_dict(asdict(profile))
+        with self._lock:
+            contact = next((c for c in self.contacts() if c.id == peer), None)
+            if contact is None:
+                raise ValueError("Профиль неизвестного собеседника")
+            self.save_contact(replace(contact, name=validated.name, profile=validated))
 
     def close(self) -> None:
         """Flush and close the profile database."""

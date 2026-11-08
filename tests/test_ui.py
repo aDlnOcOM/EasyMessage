@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from nacl.signing import SigningKey
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
@@ -18,6 +18,8 @@ from easymessage.crypto import Identity
 from easymessage.models import Contact, NetworkSettings
 from easymessage.storage import Store
 from easymessage.ui.dialogs import ContactDialog, VerifyDialog
+from easymessage.ui.profile_editor import ProfileEditor
+from easymessage.ui.profile_widgets import AvatarCropDialog, normalize_avatar, read_avatar_source
 from easymessage.ui.theme import STYLESHEET
 from easymessage.ui.window import MainWindow
 
@@ -124,3 +126,93 @@ def test_live_window_network_bridge_starts_and_stops(app: QApplication, tmp_path
         window.close()
     assert window.bridge is not None
     assert not window.bridge._worker.is_alive()
+
+
+def test_profile_editor_cancel_and_save(
+    window: MainWindow, app: QApplication, avatar_data: str
+) -> None:
+    original = window.store.profile()
+    original_style = app.styleSheet()
+    window.contact_list.setCurrentRow(0)
+    window.composer.setPlainText("unsent draft")
+    editor = ProfileEditor(original, window.identity.public_key, window)
+    editor.name_input.setText("Алексей")
+    editor.about_input.setPlainText("Draft biography")
+    editor.accent_input.set_color("#8dbef3")
+    editor.theme_input.setCurrentIndex(1)
+    assert window.store.profile() == original
+    assert app.styleSheet() == original_style
+    editor.reject()
+    assert window.store.profile() == original
+    editor = ProfileEditor(original, window.identity.public_key, window)
+    editor.name_input.setText("Алексей")
+    editor.about_input.setPlainText("Saved biography")
+    editor.avatar_data = avatar_data
+    editor.accent_input.set_color("#8dbef3")
+    editor.compact_input.setChecked(True)
+    editor.font_input.setValue(18)
+    editor.theme_input.setCurrentIndex(2)
+    editor.bubble_input.setCurrentIndex(2)
+    editor.save()
+    assert editor.result() == 1
+    window.save_profile(editor.profile)
+    assert window.store.profile().public.avatar == avatar_data
+    assert window.store.profile().public.about == "Saved biography"
+    assert "#8dbef3" in app.styleSheet()
+    assert "#19191d" in app.styleSheet()
+    assert "border-radius: 3px" in app.styleSheet()
+    assert window.composer.toPlainText() == "unsent draft"
+    assert window.contact_list.item(0).sizeHint().height() == 72
+    assert window.composer.height() == 48
+    editor = ProfileEditor(window.store.profile(), window.identity.public_key, window)
+    editor.remove_avatar()
+    editor.reset_appearance()
+    assert editor.collect().public.avatar == ""
+    assert window.store.profile().public.avatar == avatar_data  # Draft removal is cancellable.
+
+
+def test_profile_editor_limits_and_no_markup(window: MainWindow) -> None:
+    editor = ProfileEditor(window.store.profile(), window.identity.public_key, window)
+    editor.about_input.setPlainText("x" * 241)
+    assert not editor.save_button.isEnabled()
+    editor.save()
+    assert editor.result() == 0
+    editor.about_input.setPlainText("<img src='https://tracker.invalid/image'>")
+    assert editor.save_button.isEnabled()
+    editor.save()
+    assert editor.profile.public.about.startswith("<img")  # Rendered as plain text by the card.
+
+
+def test_avatar_crop_and_metadata_removal(app: QApplication, tmp_path: Path) -> None:
+    import base64
+
+    from easymessage.models import validate_avatar
+
+    source = QImage(800, 400, QImage.Format.Format_RGB32)
+    source.fill(Qt.GlobalColor.green)
+    source.setText("private GPS", "private-marker")
+    path = tmp_path / "private-file-name.png"
+    source.save(str(path))
+    decoded = read_avatar_source(path)
+    crop = AvatarCropDialog(decoded)
+    crop.show()
+    app.processEvents()
+    crop.zoom.setValue(200)
+    QTest.mousePress(crop.canvas, Qt.MouseButton.LeftButton, pos=QPoint(160, 160))
+    QTest.mouseMove(crop.canvas, QPoint(200, 160))
+    QTest.mouseRelease(crop.canvas, Qt.MouseButton.LeftButton, pos=QPoint(200, 160))
+    assert crop.canvas.offset.x() != 0
+    crop.rotate()
+    assert crop.canvas.image.width() == 400
+    assert crop.zoom.value() == 100
+    crop.use_photo()
+    validate_avatar(crop.result_avatar)
+    result = QImage.fromData(base64.b64decode(crop.result_avatar))
+    assert result.width() == result.height() == 192
+    assert not result.textKeys()
+    assert b"private-marker" not in base64.b64decode(crop.result_avatar)
+    assert normalize_avatar(source)
+    bad = tmp_path / "bad.png"
+    bad.write_text("<svg></svg>")
+    with pytest.raises(ValueError):
+        read_avatar_source(bad)

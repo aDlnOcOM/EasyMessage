@@ -12,7 +12,14 @@ from nacl.signing import SigningKey
 
 from easymessage.crypto import Identity
 from easymessage.engine import Messenger
-from easymessage.models import Contact, Endpoint, NetworkSettings
+from easymessage.models import (
+    Appearance,
+    Contact,
+    Endpoint,
+    LocalProfile,
+    NetworkSettings,
+    PublicProfile,
+)
 from easymessage.storage import Store
 from easymessage.transport import close_stream, read_frame
 
@@ -133,8 +140,19 @@ async def test_wrong_pinned_key_never_delivers(peers: tuple[Any, Any]) -> None:
     assert wrong not in alice.links
 
 
-async def test_tor_fallback_through_socks_without_local_onion_dns(tmp_path: Path) -> None:
+async def test_tor_fallback_through_socks_without_local_onion_dns(
+    tmp_path: Path, avatar_data: str
+) -> None:
     ai, astore, alice = make_peer(tmp_path / "a", free_port())
+    astore.save_profile(
+        LocalProfile(
+            public=PublicProfile(
+                name="Alice",
+                about="hidden-profile-at-proxy",
+                avatar=avatar_data,
+            )
+        )
+    )
     bi, bstore, bob = make_peer(tmp_path / "b", free_port())
     captured = bytearray()
     requested: list[str] = []
@@ -191,6 +209,10 @@ async def test_tor_fallback_through_socks_without_local_onion_dns(tmp_path: Path
         assert requested == [onion]
         assert alice.links[bi.public_key].route == "Tor"
         assert b"secret-not-visible-at-proxy" not in captured
+        assert b"hidden-profile-at-proxy" not in captured
+        assert avatar_data.encode() not in captured
+        assert bstore.contacts()[0].profile is not None
+        assert bstore.contacts()[0].profile.about == "hidden-profile-at-proxy"
     finally:
         await alice.stop()
         await bob.stop()
@@ -208,3 +230,64 @@ async def test_frame_length_limit() -> None:
     reader.feed_data(b"\xff\xff\xff\xff")
     with pytest.raises(ValueError, match="размер"):
         await read_frame(reader)
+
+
+async def test_profile_updates_over_existing_e2ee_session(
+    peers: tuple[Any, Any], avatar_data: str
+) -> None:
+    (ai, astore, alice), (bi, bstore, bob) = peers
+    contact = bstore.contacts()[0]
+    contact.verified = True
+    bstore.save_contact(contact)
+    profile = LocalProfile(
+        public=PublicProfile(
+            name="Alice",
+            about="encrypted biography",
+            avatar=avatar_data,
+            color="#8dbef3",
+            cover="grid",
+        ),
+        appearance=Appearance(theme="midnight", font_size=18),
+    )
+    astore.save_profile(profile)
+    await alice.start()
+    await bob.start()
+    await until(lambda: bstore.contacts()[0].profile == profile.public)
+    original = alice.links[bi.public_key]
+    assert bstore.contacts()[0].verified
+    assert bstore.contacts()[0].direct == contact.direct
+    assert bstore.profile().appearance == Appearance()  # Device-local preferences never sync.
+    profile.public.about = "updated in the same connection"
+    profile.public.avatar = ""
+    astore.save_profile(profile)
+    await until(lambda: bstore.contacts()[0].profile == profile.public)
+    assert alice.links[bi.public_key] is original
+    profile.share_details = False
+    astore.save_profile(profile)
+    await until(lambda: bstore.contacts()[0].profile == PublicProfile(name="Alice"))
+    assert bstore.contacts()[0].verified
+    await alice.queue_text(bi.public_key, "messages still work after profile change")
+    await until(lambda: len(bstore.messages()) == 1 and not astore.pending(bi.public_key))
+
+
+async def test_legacy_peer_without_profile_capability(
+    peers: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from easymessage import engine
+
+    (_, astore, alice), (bi, bstore, bob) = peers
+    sign = engine.sign_handshake
+
+    def legacy_sign(identity: Identity, payload: dict[str, Any]) -> dict[str, Any]:
+        return sign(
+            identity, {key: value for key, value in payload.items() if key != "capabilities"}
+        )
+
+    monkeypatch.setattr(engine, "sign_handshake", legacy_sign)
+    astore.save_profile(LocalProfile(public=PublicProfile(name="New profile name")))
+    await alice.start()
+    await bob.start()
+    await alice.queue_text(bi.public_key, "legacy-compatible text")
+    await until(lambda: len(bstore.messages()) == 1 and not astore.pending(bi.public_key))
+    assert not alice.links[bi.public_key].supports_profile
+    assert bstore.contacts()[0].profile is None
