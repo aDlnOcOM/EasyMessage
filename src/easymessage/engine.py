@@ -24,11 +24,13 @@ from easymessage.crypto import (
     sign_handshake,
     verify_handshake,
 )
+from easymessage.lan import available
 from easymessage.limits import InboundBudget, ReceiveLimitError
 from easymessage.models import (
     MAX_FILE_SIZE,
     MAX_TEXT_SIZE,
     Contact,
+    Endpoint,
     Message,
     NetworkSettings,
     PublicProfile,
@@ -84,7 +86,7 @@ class Messenger:
         self.identity = identity
         self.store = store
         self.emit = emit
-        self.settings = store.settings()
+        self.settings = store.settings().active()
         self.links: dict[str, Link] = {}
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -113,6 +115,26 @@ class Messenger:
             raise ValueError("Для звонка обновите оба клиента до версии с поддержкой голоса")
         await link.send(payload)
 
+    def _direct_endpoint(self, contact: Contact) -> Endpoint | None:
+        if self.settings.tor_only:
+            return None
+        target = (contact.lan or contact.direct) if self.settings.lan_address else contact.direct
+        return target if target and self.settings.allows_host(target.host) else None
+
+    async def _direct_stream(self, endpoint: Endpoint) -> Stream:
+        if self.settings.tor_only or not self.settings.allows_host(endpoint.host):
+            raise ConnectionAbortedError("Адрес вне выбранной сети")
+        if self.settings.lan_address:
+            if not available(self.settings.lan_address, self.settings.lan_prefix):
+                raise ConnectionAbortedError("Локальная сеть недоступна")
+            return await asyncio.wait_for(
+                asyncio.open_connection(
+                    endpoint.host, endpoint.port, local_addr=(self.settings.lan_address, 0)
+                ),
+                5,
+            )
+        return await open_direct(endpoint)
+
     async def _open_media(self, peer: str) -> Stream:
         generation = self._generation
         contact = await self._require_peer(peer)
@@ -123,9 +145,10 @@ class Messenger:
             if not contact.tor:
                 raise ValueError("В карточке собеседника нет onion-адреса для звонка")
             return await self._checked_stream(open_tor(contact.tor, self.settings), generation)
-        if contact.direct:
+        direct = self._direct_endpoint(contact)
+        if direct:
             try:
-                return await self._checked_stream(open_direct(contact.direct), generation)
+                return await self._checked_stream(self._direct_stream(direct), generation)
             except (OSError, TimeoutError):
                 if not self._current_generation(generation):
                     raise
@@ -165,6 +188,8 @@ class Messenger:
         self.settings.validate()
         generation, settings = self._generation, self.settings
         try:
+            if settings.lan_address and not available(settings.lan_address, settings.lan_prefix):
+                raise OSError("Локальная сеть недоступна")
             server = await asyncio.start_server(
                 lambda reader, writer: self._accepted(reader, writer, generation),
                 settings.bind_host,
@@ -175,7 +200,7 @@ class Messenger:
                 await server.wait_closed()
                 return
             self._server = server
-            self.emit("listener", {"ok": True, "port": self.settings.port})
+            self.emit("listener", {"ok": True, "port": settings.port, "lan": settings.lan_address})
         except OSError:
             logger.warning("Listener could not bind to the configured address")
             self.emit(
@@ -183,6 +208,9 @@ class Messenger:
                 "Не удалось открыть порт. Проверьте адрес, порт и другой экземпляр приложения.",
             )
             self.emit("listener", {"ok": False, "port": self.settings.port})
+        if settings.lan_address and self._server is None:
+            self.emit("error", "Проверьте подключение и заново выберите локальную сеть.")
+            return
         await self.refresh_contacts()
         if self._server is not None and self.settings.managed_tor and self.settings.tor_enabled:
             self._spawn(self._run_tor(generation))
@@ -256,7 +284,7 @@ class Messenger:
             await asyncio.to_thread(self.store.save_settings, settings)
             if self._stopping:
                 return
-            self.settings = replace(settings)
+            self.settings = settings.active()
             self._budgets.clear()
             self._limit_notices.clear()
             await self._disconnect_network()
@@ -394,6 +422,9 @@ class Messenger:
             return
         address = writer.get_extra_info("peername")
         source = address[0] if address else "unknown"
+        if not self.settings.allows_host(source):
+            writer.close()
+            return
         same_source = [
             w
             for w in self._admissions
@@ -454,7 +485,7 @@ class Messenger:
                     reader,
                     writer,
                     cipher,
-                    "Входящее P2P",
+                    "LAN" if self.settings.lan_address else "Входящее P2P",
                     False,
                     supports_profile="profile-v1" in hello.get("capabilities", []),
                     supports_voice=VOICE_CAPABILITY in hello.get("capabilities", []),
@@ -475,13 +506,17 @@ class Messenger:
 
     async def _dial(self, contact: Contact, *, tor: bool) -> None:
         generation = self._generation
-        if self._stopping or (not tor and self.settings.tor_only):
+        if (
+            self._stopping
+            or (not tor and self.settings.tor_only)
+            or (tor and not self.settings.tor_enabled)
+        ):
             raise ConnectionAbortedError("Прямой транспорт запрещён")
-        endpoint = contact.tor if tor else contact.direct
+        endpoint = contact.tor if tor else self._direct_endpoint(contact)
         if endpoint is None:
             raise OSError("Нет адреса собеседника")
         reader, writer = await self._checked_stream(
-            open_tor(endpoint, self.settings) if tor else open_direct(endpoint), generation
+            open_tor(endpoint, self.settings) if tor else self._direct_stream(endpoint), generation
         )
         try:
             async with asyncio.timeout(40 if tor else 10):
@@ -513,7 +548,7 @@ class Messenger:
                     reader,
                     writer,
                     cipher,
-                    "Tor" if tor else "Прямое P2P",
+                    "Tor" if tor else "LAN" if self.settings.lan_address else "Прямое P2P",
                     True,
                     supports_profile="profile-v1" in reply.get("capabilities", []),
                     supports_voice=VOICE_CAPABILITY in reply.get("capabilities", []),
@@ -541,8 +576,10 @@ class Messenger:
             self.emit("peer", {"id": peer, "state": "connecting", "route": ""})
             routes = []
             reason = "В карточке нет доступного адреса. Попросите обновлённую карточку."
-            if contact.direct and not self.settings.tor_only:
+            if self._direct_endpoint(contact):
                 routes.append(False)
+            elif self.settings.lan_address:
+                reason = "Попросите карточку из этой локальной сети."
             tor_starting = self.settings.managed_tor and (self._tor is None or not self._tor.ready)
             if contact.tor and self.settings.tor_enabled and not tor_starting:
                 routes.append(True)

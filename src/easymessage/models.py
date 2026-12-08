@@ -9,8 +9,11 @@ import struct
 import time
 import uuid
 import zlib
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from ipaddress import IPv4Address
 from typing import Any, Self
+
+from easymessage.lan import PRIVATE, local_interface, same_lan
 
 MAX_FILE_SIZE = 8 * 1024 * 1024
 MAX_TEXT_SIZE = 32_000
@@ -258,6 +261,7 @@ class Contact:
     verified: bool = False
     profile: PublicProfile | None = None
     retired_keys: list[str] = field(default_factory=list)
+    lan: Endpoint | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.public_key, str) or not re.fullmatch(
@@ -283,6 +287,8 @@ class Contact:
             raise ValueError("Onion-адрес должен быть указан в поле Tor")
         if self.tor and not self.tor.onion:
             raise ValueError("Нужен корректный адрес Tor v3 (.onion)")
+        if self.lan and not any(IPv4Address(self.lan.host) in net for net in PRIVATE):
+            raise ValueError("В карточке указан внешний адрес для локальной сети")
 
     @property
     def id(self) -> str:
@@ -295,6 +301,8 @@ class Contact:
         data.pop("verified")
         data.pop("profile")
         data.pop("retired_keys")
+        if not self.lan:
+            data.pop("lan")
         data["version"] = 1
         return "easymessage:" + base64.urlsafe_b64encode(canonical(data)).decode().rstrip("=")
 
@@ -309,7 +317,17 @@ class Contact:
             verified=bool(data.get("verified", False)),
             profile=PublicProfile.from_dict(data["profile"]) if data.get("profile") else None,
             retired_keys=data.get("retired_keys", []),
+            lan=Endpoint(**data["lan"]) if data.get("lan") else None,
         )
+
+    def preserve_routes(self, old: Self) -> None:
+        """Keep the other connection mode when replacing a card for the same key."""
+        if old.id != self.id:
+            raise ValueError("Ключ собеседника изменился")
+        if self.lan and not self.direct and not self.tor:
+            self.direct, self.tor = old.direct, old.tor
+        elif not self.lan:
+            self.lan = old.lan
 
     @classmethod
     def parse_card(cls, text: str) -> Self:
@@ -371,9 +389,47 @@ class NetworkSettings:
     inbox_total_mib: int = 1024
     inbox_peer_messages: int = 2000
     inbox_total_messages: int = 10000
+    lan_address: str = ""
+    lan_prefix: int = 0
+
+    def active(self) -> Self:
+        """Apply LAN isolation without overwriting saved Internet routes."""
+        self.validate()
+        if not self.lan_address:
+            return replace(self)
+        return replace(
+            self,
+            bind_host=self.lan_address,
+            advertised_host=self.lan_address,
+            tor_enabled=False,
+            managed_tor=False,
+            onion_host="",
+        )
+
+    def allows_host(self, host: str) -> bool:
+        """Check a direct endpoint before connecting or accepting a socket."""
+        return not self.lan_address or same_lan(self.lan_address, self.lan_prefix, host)
+
+    def invitation(self, key: str) -> Contact:
+        """Export only addresses for the currently selected transport."""
+        if self.lan_address:
+            self.validate()
+            return Contact(key, self.name, lan=Endpoint(self.lan_address, self.port))
+        return Contact(
+            key,
+            self.name,
+            direct=Endpoint(self.advertised_host, self.port)
+            if self.advertised_host and not self.tor_only
+            else None,
+            tor=Endpoint(self.onion_host, self.onion_port) if self.onion_host else None,
+        )
 
     def validate(self) -> None:
         """Reject unusable settings before a listener is restarted."""
+        if self.lan_address:
+            local_interface(self.lan_address, self.lan_prefix)
+            if self.tor_only:
+                raise ValueError("Сначала отключите «Только Tor» в настройках соединения.")
         if type(self.managed_tor) is not bool or self.tor_bridge_mode not in {
             "auto",
             "direct",

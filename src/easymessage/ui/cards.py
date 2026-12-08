@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from easymessage.models import Contact, Endpoint, NetworkSettings, fingerprint
+from easymessage.models import Contact, NetworkSettings, fingerprint
 from easymessage.ui.dialogs import label
 
 
@@ -82,16 +82,9 @@ class MyCardDialog(QDialog):
         """Refresh addresses and the current fingerprint without exposing private key material."""
         groups = fingerprint(key).split()
         self.key.setText("\n".join(" ".join(groups[i : i + 4]) for i in range(0, 16, 4)))
-        contact = Contact(
-            key,
-            settings.name,
-            direct=Endpoint(settings.advertised_host, settings.port)
-            if settings.advertised_host
-            else None,
-            tor=Endpoint(settings.onion_host, settings.onion_port) if settings.onion_host else None,
-        )
+        contact = settings.invitation(key)
         self.card.setPlainText(contact.card())
-        self._has_route = bool(contact.direct or contact.tor)
+        self._has_route = bool(contact.lan or contact.direct or contact.tor)
         self.copy.setEnabled(self._has_route and not self.busy)
         if not self.busy:
             self.status.setText(

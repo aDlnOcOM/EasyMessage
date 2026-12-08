@@ -45,14 +45,7 @@ logger = logging.getLogger(__name__)
 
 def own_contact(public_key: str, settings: NetworkSettings) -> Contact:
     """Build the public invitation from explicitly configured advertised addresses."""
-    return Contact(
-        public_key,
-        settings.name,
-        direct=Endpoint(settings.advertised_host, settings.port)
-        if settings.advertised_host
-        else None,
-        tor=Endpoint(settings.onion_host, settings.onion_port) if settings.onion_host else None,
-    )
+    return settings.invitation(public_key)
 
 
 def seed_demo(store: Store) -> None:

@@ -231,6 +231,14 @@ class SettingsDialog(QDialog):
         network_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         network_scroll.setWidget(network)
         tabs.addTab(network_scroll, "Подключение")
+        if settings.lan_address:
+            layout.addWidget(
+                label(
+                    "Активна локальная сеть. Настройки интернета применятся после выхода из неё.",
+                    "Muted",
+                    True,
+                )
+            )
         layout.addWidget(tabs, 1)
         group = QGroupBox("Прямое соединение")
         form = QFormLayout(group)
@@ -381,13 +389,12 @@ class SettingsDialog(QDialog):
         """Export the exact currently edited public connection information."""
         try:
             settings = self.collect()
-            if not settings.advertised_host and not settings.onion_host:
+            card = settings.invitation(self.own_key)
+            if not (card.lan or card.direct or card.tor):
                 raise ValueError(
                     "В карточке нет адреса. Сохраните настройки и дождитесь адреса Tor."
                 )
-            from easymessage.app import own_contact
-
-            QApplication.clipboard().setText(own_contact(self.own_key, settings).card())
+            QApplication.clipboard().setText(card.card())
             self.error.setText("Карточка скопирована. Сохраните настройки перед подключением.")
             self.error.show()
         except ValueError as exc:

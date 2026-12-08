@@ -1,0 +1,116 @@
+"""LAN selection, privacy boundaries and real sockets on the selected interface."""
+
+import asyncio
+import os
+import socket
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+from nacl.signing import SigningKey
+
+from easymessage.crypto import Identity
+from easymessage.engine import Messenger
+from easymessage.lan import interfaces, local_interface, same_lan
+from easymessage.models import Contact, Endpoint, NetworkSettings
+from easymessage.storage import Store
+
+
+def test_lan_cards_isolate_routes() -> None:
+    key = SigningKey.generate().verify_key.encode().hex()
+    saved = NetworkSettings(
+        advertised_host="example.org",
+        onion_host="a" * 56 + ".onion",
+        managed_tor=True,
+        lan_address="192.168.4.7",
+        lan_prefix=24,
+    )
+    active = saved.active()
+    assert not active.tor_enabled and not active.managed_tor and not active.onion_host
+    assert active.bind_host == saved.lan_address
+    lan = Contact.parse_card(saved.invitation(key).card())
+    assert lan.lan == Endpoint(saved.lan_address, saved.port)
+    assert not lan.direct and not lan.tor
+    normal = replace(saved, lan_address="", lan_prefix=0).invitation(key)
+    lan.preserve_routes(normal)
+    assert lan.direct == normal.direct and lan.tor == normal.tor
+    normal.preserve_routes(lan)
+    assert normal.lan == lan.lan
+    with pytest.raises(ValueError, match="Только Tor"):
+        replace(saved, tor_only=True, bind_host="127.0.0.1").validate()
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "192.168.5.3",
+        "192.168.4.0",
+        "192.168.4.255",
+        "10.0.0.1",
+        "1.1.1.1",
+        "localhost",
+        "::1",
+        "example.com",
+        "127.0.0.1",
+    ],
+)
+def test_lan_denies_other_routes(target: str) -> None:
+    assert not same_lan("192.168.4.7", 24, target)
+    assert same_lan("192.168.4.7", 24, "192.168.4.9")
+    with pytest.raises(ValueError):
+        local_interface("192.168.4.7", 8)
+
+
+async def test_lan_prevents_external_dial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    identity = Identity(SigningKey.generate(), os.urandom(32))
+    store = Store(tmp_path, identity.storage_key)
+    store.save_settings(NetworkSettings(lan_address="192.168.2.4", lan_prefix=24))
+    engine = Messenger(identity, store, lambda *_: None)
+    peer = Contact("aa" * 32, "Б", Endpoint("example.org", 80), Endpoint("a" * 56 + ".onion", 123))
+    dial = AsyncMock()
+    monkeypatch.setattr(asyncio, "open_connection", dial)
+    try:
+        for tor in (True, False):
+            with pytest.raises(OSError):
+                await engine._dial(peer, tor=tor)
+        dial.assert_not_called()
+    finally:
+        await engine.stop()
+        store.close()
+
+
+async def test_two_lan_clients(tmp_path: Path) -> None:
+    if not interfaces():
+        pytest.skip("No active private IPv4 interface")
+    _, address, prefix = interfaces()[0]
+    peers = []
+    try:
+        for name in ("alice", "bob"):
+            identity = Identity(SigningKey.generate(), os.urandom(32))
+            store = Store(tmp_path / name, identity.storage_key)
+            with socket.socket() as tcp:
+                tcp.bind((address, 0))
+                port = tcp.getsockname()[1]
+            settings = NetworkSettings(
+                lan_address=address, lan_prefix=prefix, port=port, managed_tor=True
+            )
+            store.save_settings(settings)
+            node = Messenger(identity, store, lambda *_: None)
+            peers.append(node)
+            await node.start()
+            assert node._server and not node._tor
+        alice, bob = peers
+        for client, other in ((alice, bob), (bob, alice)):
+            client.store.save_contact(other.settings.invitation(other.identity.public_key))
+            await client.refresh_contacts()
+        await alice.queue_text(bob.identity.public_key, "в локальной сети")
+        async with asyncio.timeout(12):
+            while alice.store.pending(bob.identity.public_key):
+                await asyncio.sleep(0.05)
+        assert bob.store.messages()[0].text == "в локальной сети"
+        assert alice.links[bob.identity.public_key].route == "LAN"
+    finally:
+        for peer in peers:
+            await peer.stop()
+            peer.store.close()

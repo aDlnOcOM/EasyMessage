@@ -525,6 +525,8 @@ class MainWindow(QMainWindow):
             route = state.get("route") or "Ожидание собеседника"
             self.details_layout.addWidget(label(route, "Muted", True))
             addresses = []
+            if contact.lan:
+                addresses.append(f"LAN  ·  {contact.lan.host}:{contact.lan.port}")
             if contact.direct:
                 addresses.append(f"P2P  ·  {contact.direct.host}:{contact.direct.port}")
             if contact.tor:
@@ -929,7 +931,9 @@ class MainWindow(QMainWindow):
         elif kind == "listener":
             self._listener_ready = bool(data["ok"])
             self.status_label.setText(
-                f"●  Локальный узел · порт {data['port']}"
+                f"●  Локальная сеть · {data['lan']}"
+                if data.get("lan")
+                else f"●  Локальный узел · порт {data['port']}"
                 if data["ok"]
                 else "●  Входящий порт недоступен"
             )
@@ -970,6 +974,7 @@ class MainWindow(QMainWindow):
             contact = dialog.contact
             existing = self.contacts.get(contact.id)
             if existing:
+                contact.preserve_routes(existing)
                 contact.verified = existing.verified
                 contact.profile = existing.profile
                 contact.retired_keys = existing.retired_keys
@@ -1031,6 +1036,7 @@ class MainWindow(QMainWindow):
             return
         contact = dialog.contact
         if contact.id == old.id:
+            contact.preserve_routes(old)
             contact.verified, contact.profile, contact.retired_keys = (
                 old.verified,
                 old.profile,
