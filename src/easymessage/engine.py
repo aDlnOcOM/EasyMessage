@@ -1,13 +1,11 @@
 """Async messaging service: authentication, reliable delivery and reconnects."""
 
 import asyncio
-import base64
 import contextlib
 import hashlib
 import logging
 import secrets
 import time
-import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -20,12 +18,13 @@ from nacl.public import PrivateKey
 from easymessage.crypto import (
     Identity,
     SessionCipher,
-    encode_file,
     sign_handshake,
     verify_handshake,
 )
 from easymessage.lan import available
 from easymessage.limits import InboundBudget, ReceiveLimitError
+from easymessage.mailbox import Mailbox
+from easymessage.messages import decode_message, encode_message
 from easymessage.models import (
     MAX_FILE_SIZE,
     MAX_TEXT_SIZE,
@@ -36,7 +35,6 @@ from easymessage.models import (
     PublicProfile,
     canonical,
     decode_object,
-    safe_filename,
 )
 from easymessage.storage import Store
 from easymessage.tor import ManagedTor
@@ -212,6 +210,16 @@ class Messenger:
             self.emit("error", "Проверьте подключение и заново выберите локальную сеть.")
             return
         await self.refresh_contacts()
+        if settings.lan_address and settings.lan_folder and self._current_generation(generation):
+            mailbox = Mailbox(
+                self.identity,
+                self.store,
+                settings,
+                self.emit,
+                self._budgets,
+                lambda key: key in self.links,
+            )
+            self._spawn(mailbox.run())
         if self._server is not None and self.settings.managed_tor and self.settings.tor_enabled:
             self._spawn(self._run_tor(generation))
         elif self.settings.managed_tor and self.settings.tor_enabled:
@@ -284,10 +292,13 @@ class Messenger:
             await asyncio.to_thread(self.store.save_settings, settings)
             if self._stopping:
                 return
+            changed_box = self.settings.lan_box_id != settings.lan_box_id
             self.settings = settings.active()
             self._budgets.clear()
             self._limit_notices.clear()
             await self._disconnect_network()
+            if changed_box:
+                await asyncio.to_thread(self.store.reset_shared_copies)
             if not self._stopping:
                 await self.start()
             self.emit("changed", None)
@@ -336,6 +347,7 @@ class Messenger:
                         cancelled = True
                 self.identity = replacement
                 self.emit("identity", replacement)
+                await asyncio.to_thread(self.store.reset_shared_copies)
                 if cancelled:
                     raise asyncio.CancelledError
             finally:
@@ -367,7 +379,9 @@ class Messenger:
         if not text or len(text) > MAX_TEXT_SIZE:
             raise ValueError(f"Сообщение должно содержать от 1 до {MAX_TEXT_SIZE} символов")
         peer = (await self._require_peer(peer, resolve_alias=True)).id
-        await asyncio.to_thread(self.store.save_message, Message(peer, text=text))
+        await asyncio.to_thread(
+            self.store.save_message, Message(peer, text=text, mailbox_id=self.settings.lan_box_id)
+        )
         self.emit("changed", peer)
 
     async def queue_file(self, peer: str, path: Path) -> None:
@@ -385,7 +399,12 @@ class Messenger:
         blob_id = await asyncio.to_thread(self.store.save_blob, data)
         kind = "image" if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} else "file"
         message = Message(
-            peer, kind=kind, filename=path.name[:240], size=len(data), blob_id=blob_id
+            peer,
+            kind=kind,
+            filename=path.name[:240],
+            size=len(data),
+            blob_id=blob_id,
+            mailbox_id=self.settings.lan_box_id,
         )
         try:
             await asyncio.to_thread(self.store.save_message, message)
@@ -698,26 +717,13 @@ class Messenger:
                 for message in pending:
                     if time.monotonic() - sent.get(message.id, -100) < 12:
                         continue
-                    payload: dict[str, Any] = {
-                        "type": "message",
-                        "id": message.id,
-                        "kind": message.kind,
-                        "text": message.text,
-                        "filename": message.filename,
-                        "size": message.size,
-                    }
-                    if message.blob_id:
-                        try:
-                            data = await asyncio.to_thread(
-                                self.store.read_blob, message.blob_id, message.content_hash
-                            )
-                        except (OSError, CryptoError, ValueError):
-                            await asyncio.to_thread(self.store.fail_attachment, message.id)
-                            self.emit("changed", link.peer)
-                            self.emit("error", "Вложение недоступно. Отправьте файл повторно.")
-                            continue
-                        payload["data"] = encode_file(data)
-                        payload["sha256"] = hashlib.sha256(data).hexdigest()
+                    try:
+                        payload = await asyncio.to_thread(encode_message, self.store, message)
+                    except (OSError, CryptoError, ValueError):
+                        await asyncio.to_thread(self.store.fail_attachment, message.id)
+                        self.emit("changed", link.peer)
+                        self.emit("error", "Вложение недоступно. Отправьте файл повторно.")
+                        continue
                     await link.send(payload)
                     sent[message.id] = time.monotonic()
                 pending_ids = {m.id for m in pending}
@@ -733,66 +739,10 @@ class Messenger:
             await close_stream(link.writer)
 
     async def _receive(self, link: Link, payload: dict[str, Any]) -> None:
-        message_id = str(uuid.UUID(payload["id"]))
-        kind = payload["kind"]
-        text = payload.get("text", "")
-        if (
-            kind not in {"text", "file", "image"}
-            or not isinstance(text, str)
-            or len(text) > MAX_TEXT_SIZE
-        ):
-            raise ValueError("Некорректное сообщение")
-        message = Message(
-            link.peer, text=text, kind=kind, id=message_id, outgoing=False, status="delivered"
-        )
-        data = None
-        if kind in {"file", "image"}:
-            encoded = payload["data"]
-            if not isinstance(encoded, str) or len(encoded) > (MAX_FILE_SIZE + 2) // 3 * 4:
-                raise ValueError("Слишком большой файл")
-            data = base64.b64decode(encoded, validate=True)
-            if (
-                type(payload.get("size")) is not int
-                or len(data) > MAX_FILE_SIZE
-                or len(data) != payload["size"]
-            ):
-                raise ValueError("Недопустимый размер файла")
-            digest = hashlib.sha256(data).hexdigest()
-            if not isinstance(payload.get("sha256"), str) or payload["sha256"] != digest:
-                raise ValueError("Повреждённый файл")
-            name = payload["filename"]
-            if not isinstance(name, str) or not 1 <= len(name) <= 240:
-                raise ValueError("Недопустимое имя файла")
-            # A remote filename is display text only, never a local destination path.
-            message.filename = safe_filename(name)
-            message.size = len(data)
-            message.content_hash = digest
-        elif not text.strip():
-            raise ValueError("Пустое сообщение")
-        existing = await asyncio.to_thread(self.store.message, message_id)
-        if existing:
-            if (
-                existing.peer_id != link.peer
-                or existing.outgoing
-                or any(
-                    getattr(existing, field) != getattr(message, field)
-                    for field in ("text", "kind", "filename", "size", "content_hash")
-                )
-            ):
-                raise ValueError("Конфликт идентификаторов сообщений")
-            await link.send({"type": "ack", "id": message_id})
-            return
-        try:
-            received = await asyncio.to_thread(self.store.receive, message, data)
-        except Exception:
-            if message.blob_id:
-                await asyncio.to_thread(self.store.discard_blob, message.blob_id)
-            raise
-        if received:
+        message, data = await asyncio.to_thread(decode_message, link.peer, payload)
+        if await asyncio.to_thread(self.store.receive, message, data):
             self.emit("received", link.peer)
-        elif message.blob_id:
-            await asyncio.to_thread(self.store.discard_blob, message.blob_id)
-        await link.send({"type": "ack", "id": message_id})
+        await link.send({"type": "ack", "id": message.id})
 
     async def stop(self) -> None:
         """Stop listener, peer tasks and streams before the profile is closed."""

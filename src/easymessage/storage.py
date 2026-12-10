@@ -150,6 +150,8 @@ class Store:
                             raise ValueError("Индекс собеседника в истории подменён")
                         message.original_peer_id = message.original_peer_id or old_key
                         message.peer_id = replacement.id
+                        if message.status == "stored":
+                            message.status = "queued"
                         self._db.execute(
                             "UPDATE records SET peer=?, payload=? WHERE kind='message' AND id=?",
                             (replacement.id, self._seal("message", key, asdict(message)), key),
@@ -361,7 +363,7 @@ class Store:
                 self._outbox = {
                     message.id: message
                     for message in self._iter_messages()
-                    if message.outgoing and message.status == "queued"
+                    if message.outgoing and message.status in {"queued", "stored"}
                 }
             return sorted(
                 (replace(message) for message in self._outbox.values() if message.peer_id == peer),
@@ -370,21 +372,46 @@ class Store:
 
     def _update_outbox(self, message: Message) -> None:
         if self._outbox is not None:
-            if message.outgoing and message.status == "queued":
+            if message.outgoing and message.status in {"queued", "stored"}:
                 self._outbox[message.id] = replace(message)
             else:
                 self._outbox.pop(message.id, None)
+
+    def mark_stored(self, peer: str, message_id: str, stored: bool) -> bool:
+        """Track shared copies without overriding an authenticated acknowledgement."""
+        with self._lock:
+            message = self.message(message_id)
+            previous, new = ("queued", "stored") if stored else ("stored", "queued")
+            if (
+                not message
+                or message.peer_id != peer
+                or not message.outgoing
+                or message.status != previous
+            ):
+                return False
+            message.status = new
+            self._put("message", message.id, asdict(message), peer)
+            self._update_outbox(message)
+            return True
+
+    def reset_shared_copies(self) -> None:
+        """Invalidate visible staging state when the mailbox or local identity changes."""
+        with self._lock:
+            for contact in self.contacts():
+                for message in self.pending(contact.id):
+                    if message.status == "stored":
+                        self.mark_stored(contact.id, message.id, False)
 
     def fail_attachment(self, message_id: str) -> None:
         """Keep an unavailable outgoing file in history without blocking other messages."""
         with self._lock:
             message = self.message(message_id)
-            if message and message.outgoing and message.status == "queued":
+            if message and message.outgoing and message.status in {"queued", "stored"}:
                 message.status = "failed"
                 self._put("message", message.id, asdict(message), message.peer_id)
                 self._update_outbox(message)
 
-    def acknowledge(self, peer: str, message_id: str) -> bool:
+    def acknowledge(self, peer: str, message_id: str, *, mailbox_id: str = "") -> bool:
         """Mark only an outgoing message for this authenticated peer as delivered."""
         with self._lock:
             row = self._db.execute(
@@ -396,7 +423,7 @@ class Store:
             message = Message(**self._open("message", message_id, row[0]))
             if message.peer_id != peer:
                 raise ValueError("Индекс собеседника в истории подменён")
-            if not message.outgoing:
+            if not message.outgoing or (mailbox_id and message.mailbox_id != mailbox_id):
                 return False
             message.status = "delivered"
             self._put("message", message.id, asdict(message), message.peer_id)

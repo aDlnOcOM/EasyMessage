@@ -363,6 +363,7 @@ class Message:
     blob_id: str = ""
     content_hash: str = ""
     original_peer_id: str = ""
+    mailbox_id: str = ""
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     created: float = field(default_factory=time.time)
     outgoing: bool = True
@@ -391,6 +392,8 @@ class NetworkSettings:
     inbox_total_messages: int = 10000
     lan_address: str = ""
     lan_prefix: int = 0
+    lan_folder: str = ""
+    lan_box_id: str = ""
 
     def active(self) -> Self:
         """Apply LAN isolation without overwriting saved Internet routes."""
@@ -430,6 +433,10 @@ class NetworkSettings:
             local_interface(self.lan_address, self.lan_prefix)
             if self.tor_only:
                 raise ValueError("Сначала отключите «Только Tor» в настройках соединения.")
+        if (self.lan_folder or self.lan_box_id) and not (
+            self.lan_address and self.lan_folder and re.fullmatch("[0-9a-f]{32}", self.lan_box_id)
+        ):
+            raise ValueError("Сначала проверьте папку хранилища.")
         if type(self.managed_tor) is not bool or self.tor_bridge_mode not in {
             "auto",
             "direct",
