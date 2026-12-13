@@ -303,6 +303,8 @@ class Contact:
         data.pop("retired_keys")
         if not self.lan:
             data.pop("lan")
+        else:
+            data["direct"] = data["tor"] = None
         data["version"] = 1
         return "easymessage:" + base64.urlsafe_b64encode(canonical(data)).decode().rstrip("=")
 
@@ -343,6 +345,8 @@ class Contact:
                 raise ValueError("Карточка должна содержать объект")
             if type(data.get("version")) is not int or data["version"] != 1:
                 raise ValueError("Неподдерживаемая версия карточки")
+            if data.get("lan") and (data.get("direct") or data.get("tor")):
+                raise ValueError("Карточка LAN содержит другие маршруты")
             data["verified"] = False
             data.pop("profile", None)
             data.pop("retired_keys", None)
@@ -364,6 +368,7 @@ class Message:
     content_hash: str = ""
     original_peer_id: str = ""
     mailbox_id: str = ""
+    lan_only: bool = False
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     created: float = field(default_factory=time.time)
     outgoing: bool = True

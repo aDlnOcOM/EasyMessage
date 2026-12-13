@@ -375,17 +375,22 @@ class Messenger:
 
     async def queue_text(self, peer: str, text: str) -> None:
         """Persist text before it is eligible for network delivery."""
+        settings = self.settings
         text = text.strip()
         if not text or len(text) > MAX_TEXT_SIZE:
             raise ValueError(f"Сообщение должно содержать от 1 до {MAX_TEXT_SIZE} символов")
         peer = (await self._require_peer(peer, resolve_alias=True)).id
         await asyncio.to_thread(
-            self.store.save_message, Message(peer, text=text, mailbox_id=self.settings.lan_box_id)
+            self.store.save_message,
+            Message(
+                peer, text=text, mailbox_id=settings.lan_box_id, lan_only=bool(settings.lan_address)
+            ),
         )
         self.emit("changed", peer)
 
     async def queue_file(self, peer: str, path: Path) -> None:
         """Read a bounded file off the UI thread and enqueue its encrypted blob."""
+        settings = self.settings
         peer = (await self._require_peer(peer, resolve_alias=True)).id
 
         def load() -> bytes:
@@ -404,7 +409,8 @@ class Messenger:
             filename=path.name[:240],
             size=len(data),
             blob_id=blob_id,
-            mailbox_id=self.settings.lan_box_id,
+            mailbox_id=settings.lan_box_id,
+            lan_only=bool(settings.lan_address),
         )
         try:
             await asyncio.to_thread(self.store.save_message, message)
@@ -623,6 +629,8 @@ class Messenger:
                     reason = (
                         "Tor не смог подключиться к собеседнику. Убедитесь, что он в сети."
                         if tor
+                        else "Нет связи по LAN. Проверьте сеть и адрес в карточке."
+                        if self.settings.lan_address
                         else "Прямой адрес недоступен через интернет. Нужен входящий порт или Tor."
                     )
                 except Exception:
@@ -715,6 +723,8 @@ class Messenger:
                         last_profile = digest
                 pending = await asyncio.to_thread(self.store.pending, link.peer)
                 for message in pending:
+                    if message.lan_only and link.route != "LAN":
+                        continue
                     if time.monotonic() - sent.get(message.id, -100) < 12:
                         continue
                     try:

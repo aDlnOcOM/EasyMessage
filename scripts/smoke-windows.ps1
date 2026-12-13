@@ -22,7 +22,7 @@ try {
     $tor.Refresh()
     if ($tor.ExitCode -ne 0) { throw 'Bundled Tor failed to launch' }
     Write-Host 'Bundled Tor launch: passed'
-    foreach ($state in @('conversation', 'welcome', 'profile', 'appearance', 'audio', 'call', 'card')) {
+    foreach ($state in @('conversation', 'welcome', 'profile', 'appearance', 'audio', 'call', 'card', 'lan')) {
         $screenshot = Join-Path $projectRoot "dist\frozen-$state.png"
         $errorLog = Join-Path $projectRoot "dist\frozen-$state-stderr.log"
         $arguments = @('--demo', '--screenshot', "`"$screenshot`"")
@@ -30,6 +30,7 @@ try {
         if ($state -eq 'profile' -or $state -eq 'appearance') { $arguments += @('--preview-profile', $state) }
         if ($state -eq 'audio') { $arguments += '--preview-audio' }
         if ($state -eq 'call') { $arguments += '--preview-call' }
+        if ($state -eq 'lan') { $arguments += '--preview-lan' }
         if ($state -eq 'card') { $arguments += '--preview-card' }
         $started = Get-Date
         $process = Start-Process -FilePath $executable -ArgumentList $arguments `

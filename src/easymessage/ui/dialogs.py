@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from easymessage.crypto import Identity
 from easymessage.models import Contact, NetworkSettings, fingerprint
+from easymessage.ui.file_dialog import choose_file
 from easymessage.ui.theme import icon
 
 
@@ -74,12 +75,15 @@ class ProfileDialog(QDialog):
         self.password.setPlaceholderText("Пароль · не менее 10 символов")
         self.password.setMaxLength(1024)
         layout.addWidget(self.password)
+        self.lan_settings: NetworkSettings | None = None
+        self.lan_only = QCheckBox("Только локальная сеть · без интернета")
         self.confirm = QLineEdit()
         self.confirm.setEchoMode(QLineEdit.EchoMode.Password)
         self.confirm.setPlaceholderText("Повторите пароль")
         self.confirm.setMaxLength(1024)
         if self.is_new:
             layout.addWidget(self.confirm)
+            layout.addWidget(self.lan_only)
             layout.addWidget(
                 label("Пароль нельзя сбросить. Сохраните его в надёжном месте.", "Muted", True)
             )
@@ -103,6 +107,18 @@ class ProfileDialog(QDialog):
                 from easymessage.models import PublicProfile
 
                 self.display_name = PublicProfile(name=self.name_input.text()).name
+            self.lan_settings = None
+            if self.is_new and self.lan_only.isChecked():
+                if len(password) < 10:
+                    raise ValueError("Используйте пароль длиной не менее 10 символов")
+                from easymessage.ui.lan_dialog import LanDialog
+
+                setup = LanDialog(
+                    NetworkSettings(name=self.display_name, managed_tor=True), self.folder, self
+                )
+                if not setup.exec():
+                    return
+                self.lan_settings = setup.settings
             self.identity = (
                 Identity.create(self.folder, password)
                 if self.is_new
@@ -144,6 +160,10 @@ class ContactDialog(QDialog):
         self.card.setPlaceholderText("easymessage:…")
         self.card.setAcceptRichText(False)
         layout.addWidget(self.card)
+        load = QPushButton("Открыть карточку из файла…")
+        load.setObjectName("Outline")
+        load.clicked.connect(self.open_card)
+        layout.addWidget(load)
         self.error = label("", "Error", True)
         self.error.hide()
         layout.addWidget(self.error)
@@ -154,6 +174,23 @@ class ContactDialog(QDialog):
         add.clicked.connect(self.import_card)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def open_card(self) -> None:
+        """Load an untrusted bounded public card for explicit confirmation."""
+
+        def read(path: Path) -> None:
+            try:
+                with path.open("rb") as stream:
+                    value = stream.read(4097).decode("ascii")
+                parsed = Contact.parse_card(value)
+                self.card.setPlainText(value)
+                self.error.setText(f"Карточка · {parsed.name}. Сверьте ключи после добавления.")
+            except (OSError, ValueError, TypeError, AttributeError):
+                self.card.clear()
+                self.error.setText("Файл не содержит корректную карточку EasyMessage.")
+            self.error.show()
+
+        choose_file(self, "Открыть карточку", read, name_filter="Карточка EasyMessage (*.emcard)")
 
     def import_card(self) -> None:
         """Validate an invitation without inheriting its claimed verification state."""

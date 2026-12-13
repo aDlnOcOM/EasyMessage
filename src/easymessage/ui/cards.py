@@ -1,5 +1,7 @@
 """Own invitation and explicit, out-of-band approval of contact-key changes."""
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
@@ -17,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from easymessage.models import Contact, NetworkSettings, fingerprint
 from easymessage.ui.dialogs import label
+from easymessage.ui.file_dialog import choose_file
 
 
 class MyCardDialog(QDialog):
@@ -58,6 +61,9 @@ class MyCardDialog(QDialog):
         self.copy.setObjectName("Primary")
         self.copy.clicked.connect(self.copy_card)
         row.addWidget(self.copy)
+        self.export = QPushButton("Сохранить в файл…")
+        self.export.clicked.connect(self.save_card)
+        row.addWidget(self.export)
         settings_button = QPushButton("Подключение")
         settings_button.clicked.connect(self.settings_requested.emit)
         row.addWidget(settings_button)
@@ -84,11 +90,15 @@ class MyCardDialog(QDialog):
         self.key.setText("\n".join(" ".join(groups[i : i + 4]) for i in range(0, 16, 4)))
         contact = settings.invitation(key)
         self.card.setPlainText(contact.card())
+        self.export.setVisible(bool(contact.lan))
+        self.export.setEnabled(not self.busy and not self._demo)
         self._has_route = bool(contact.lan or contact.direct or contact.tor)
         self.copy.setEnabled(self._has_route and not self.busy)
         if not self.busy:
             self.status.setText(
-                "Карточка готова"
+                "Карточка LAN · добавьте друг друга через Ctrl+N и сверьте ключи."
+                if contact.lan
+                else "Карточка готова"
                 if self._has_route
                 else (
                     "Tor создаёт адрес подключения…"
@@ -96,6 +106,35 @@ class MyCardDialog(QDialog):
                     else "В карточке нет адреса. Настройте подключение."
                 )
             )
+
+    def save_card(self) -> None:
+        """Export a public LAN invitation for transfer by USB, without secrets or paths."""
+        text = self.card.toPlainText()
+        contact = Contact.parse_card(text)
+        if self._demo or self.busy or not contact.lan:
+            return
+
+        def write(path: Path) -> None:
+            if self.busy or self.card.toPlainText() != text:
+                self.status.setText("Карточка изменилась. Сохраните её заново.")
+                return
+            try:
+                with path.open("x", encoding="ascii") as stream:
+                    stream.write(text)
+                self.status.setText("Передайте файл собеседнику. Он откроет его через Ctrl+N.")
+            except FileExistsError:
+                self.status.setText("Файл уже существует. Выберите другое имя.")
+            except OSError:
+                self.status.setText("Не удалось записать файл. Выберите другую папку.")
+
+        choose_file(
+            self,
+            "Сохранить публичную карточку",
+            write,
+            name_filter="Карточка EasyMessage (*.emcard)",
+            save=True,
+            suggested_name=f"EasyMessage-{contact.id[:8]}.emcard",
+        )
 
     def copy_card(self) -> None:
         """Copy only a routable public invitation."""
@@ -107,6 +146,7 @@ class MyCardDialog(QDialog):
         """Prevent a second rotation or dismissal while the vault replacement is committing."""
         self.busy = value
         self.rotate.setEnabled(not value and not self._demo)
+        self.export.setEnabled(not value and not self._demo)
         self.copy.setEnabled(not value and self._has_route)
         if value:
             self.status.setText("Создание новой карточки…")

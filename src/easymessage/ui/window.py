@@ -48,6 +48,7 @@ from easymessage.ui.call_bar import CallBar
 from easymessage.ui.cards import ConfirmContactKeyDialog, MyCardDialog
 from easymessage.ui.dialogs import ContactDialog, SettingsDialog, VerifyDialog, label
 from easymessage.ui.file_dialog import choose_file
+from easymessage.ui.lan_dialog import LanDialog
 from easymessage.ui.profile_editor import ProfileEditor
 from easymessage.ui.profile_widgets import AvatarLabel, ProfileCard, avatar_pixmap
 from easymessage.ui.theme import contrast_text, icon, stylesheet
@@ -198,6 +199,7 @@ class MainWindow(QMainWindow):
             ("Ctrl+,", self.settings),
             ("Ctrl+P", self.edit_profile),
             ("Ctrl+I", self.my_card),
+            ("Ctrl+Shift+L", self.lan_settings),
             ("Ctrl+Shift+A", self.audio_settings),
             ("Ctrl+Shift+M", self.toggle_microphone),
             ("Ctrl+L", self.close),
@@ -303,6 +305,15 @@ class MainWindow(QMainWindow):
         add.setObjectName("Primary")
         add.clicked.connect(self.add_contact)
         foot.addWidget(add)
+        lan = QPushButton("  Локальная сеть")
+        lan.setObjectName("Outline")
+        lan.setIcon(icon("lan"))
+        lan.setToolTip("Локальная сеть и хранилище · Ctrl+Shift+L")
+        lan.clicked.connect(self.lan_settings)
+        foot.addWidget(lan)
+        self.mailbox_status = label("", "Muted", True)
+        self.mailbox_status.hide()
+        foot.addWidget(self.mailbox_status)
         self.status_label = label("Запускаем локальный узел…", "Muted", True)
         self.status_label.setStyleSheet("font-size: 11px; color: #8d9e90;")
         foot.addWidget(self.status_label)
@@ -659,7 +670,16 @@ class MainWindow(QMainWindow):
         elif state.get("state") == "connecting":
             text = "Подключаемся к собеседнику…"
         else:
-            text = state.get("reason") or "Не в сети · сообщения останутся в очереди"
+            contact = self.contacts.get(self.peer)
+            if self.mailbox_status.isVisible() and contact:
+                if not contact.lan:
+                    text = "Не в сети · попросите LAN-карточку"
+                elif not contact.verified:
+                    text = "Для доставки через папку сверьте ключи"
+                else:
+                    text = "Не в сети · " + self.mailbox_status.text()
+            else:
+                text = state.get("reason") or "Не в сети · сообщения останутся в очереди"
         self.chat_status.setText(text)
         self.call_button.setEnabled(
             bool(
@@ -794,9 +814,13 @@ class MainWindow(QMainWindow):
             layout.addWidget(label(f"{message.size / 1024:.1f} КБ  ·  Сохранить ↓", "Muted"))
         footer = datetime.fromtimestamp(message.created).strftime("%H:%M")
         if message.outgoing:
-            footer += "  ·  " + {"delivered": "Доставлено", "failed": "Ошибка отправки"}.get(
-                message.status, "В очереди"
-            )
+            footer += "  ·  " + {
+                "delivered": "Доставлено",
+                "failed": "Ошибка отправки",
+                "stored": "В хранилище",
+            }.get(message.status, "В очереди")
+        if message.outgoing and message.lan_only and message.status == "queued":
+            footer += " · только LAN"
         meta = label(footer, "Muted")
         meta.setStyleSheet("font-size: 10px; color: #a1b59e;")
         if message.original_peer_id and message.original_peer_id != message.peer_id:
@@ -853,10 +877,18 @@ class MainWindow(QMainWindow):
                 if state == "error"
                 else f"Tor · подключение {data.get('progress', 0)}%"
             )
+        elif kind == "mailbox":
+            self.mailbox_status.setText(str(data))
+            self.mailbox_status.show()
+            self._update_status()
         elif kind == "settings_saved":
             if data["success"]:
                 self._refresh_card()
-                self.notify("Настройки применены")
+                if data.get("lan") and self._listener_ready:
+                    self.notify("LAN включена. Обменяйтесь карточками и сверьте ключи.")
+                    QTimer.singleShot(0, self, self.my_card)
+                elif self._listener_ready:
+                    self.notify("Настройки применены")
         elif kind == "text_saved":
             self._pending_texts.discard(data["peer"])
             if data["success"]:
@@ -930,6 +962,7 @@ class MainWindow(QMainWindow):
                 self._render_details()
         elif kind == "listener":
             self._listener_ready = bool(data["ok"])
+            self.mailbox_status.hide()
             self.status_label.setText(
                 f"●  Локальная сеть · {data['lan']}"
                 if data.get("lan")
@@ -1076,6 +1109,18 @@ class MainWindow(QMainWindow):
             self.store.save_contact(contact)
             self._render_details()
             self.notify("Отпечаток ключа собеседника подтверждён.")
+
+    def lan_settings(self) -> None:
+        """Configure the private subnet and optional shared delivery folder."""
+        dialog = LanDialog(self.store.settings(), self.store.folder, self, demo=self.demo)
+        if dialog.exec() and self.bridge:
+            self._stop_local_call("ended")
+            self.bridge.submit(
+                self.bridge.engine.apply_settings(dialog.settings),
+                completion=("settings_saved", {"lan": bool(dialog.settings.lan_address)}),
+            )
+            self.notify("Переподключение…")
+        dialog.deleteLater()
 
     def settings(self) -> None:
         """Edit local network settings and make a public invitation available."""

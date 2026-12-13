@@ -35,6 +35,7 @@ from easymessage.storage import Store
 from easymessage.ui.audio_dialog import AudioDialog
 from easymessage.ui.cards import MyCardDialog
 from easymessage.ui.dialogs import ProfileDialog
+from easymessage.ui.lan_dialog import LanDialog
 from easymessage.ui.profile_editor import ProfileEditor
 from easymessage.ui.profile_widgets import normalize_avatar
 from easymessage.ui.theme import STYLESHEET
@@ -212,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--preview-call", action="store_true", help="Макет голосового звонка без микрофона"
     )
+    parser.add_argument("--preview-lan", action="store_true", help="Локальная сеть в демо")
     parser.add_argument("--preview-card", action="store_true", help="Моя карточка в демо")
     parser.add_argument(
         "--audio-self-test", action="store_true", help="Проверка Opus и DSP без аудиоустройств"
@@ -238,10 +240,20 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--screenshot требует --demo, чтобы не захватить личную переписку")
     if args.preview_profile and not args.demo:
         parser.error("--preview-profile требует --demo")
-    if (args.preview_audio or args.preview_call or args.preview_card) and not args.demo:
+    if (
+        args.preview_audio or args.preview_call or args.preview_card or args.preview_lan
+    ) and not args.demo:
         parser.error("Аудиопревью требует --demo")
     if (
-        sum(bool(value) for value in (args.preview_audio, args.preview_profile, args.preview_card))
+        sum(
+            bool(value)
+            for value in (
+                args.preview_audio,
+                args.preview_profile,
+                args.preview_card,
+                args.preview_lan,
+            )
+        )
         > 1
     ):
         parser.error("Выберите одно окно для предпросмотра")
@@ -287,15 +299,20 @@ def main(argv: list[str] | None = None) -> int:
         attachments_ready = store.upgrade_attachments()
         if not temporary and dialog.is_new:
             store.save_profile(LocalProfile(public=PublicProfile(name=dialog.display_name)))
+        first_lan = bool(not temporary and dialog.is_new and dialog.lan_settings)
+        if first_lan and dialog.lan_settings:
+            store.save_settings(dialog.lan_settings)
         if temporary and not args.empty:
             seed_demo(store)
         window = MainWindow(identity, store, demo=args.demo)
         if not attachments_ready:
             window.notify("Некоторые вложения повреждены или отсутствуют", error=True)
         window.show()
+        if first_lan:
+            QTimer.singleShot(0, window, window.my_card)
         if args.demo and not args.empty:
             window.contact_list.setCurrentRow(0)
-        preview: ProfileEditor | AudioDialog | MyCardDialog | None = None
+        preview: ProfileEditor | AudioDialog | MyCardDialog | LanDialog | None = None
         if args.preview_profile:
             preview = ProfileEditor(store.profile(), identity.public_key, window)
             if args.preview_profile == "appearance":
@@ -307,6 +324,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         if args.preview_audio:
             preview = AudioDialog(window.audio, window)
+            preview.show()
+        if args.preview_lan:
+            preview = LanDialog(store.settings(), folder, window, demo=True)
+            preview.mode.setCurrentIndex(3)
             preview.show()
         if args.preview_card:
             preview = MyCardDialog(identity.public_key, store.settings(), demo=True, parent=window)

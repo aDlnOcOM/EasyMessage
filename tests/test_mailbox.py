@@ -187,6 +187,40 @@ async def test_no_old_history_or_online_copies(clients: tuple[Mailbox, Mailbox])
     assert not packets(a)
 
 
+async def test_restart_and_rotated_contact(clients: tuple[Mailbox, Mailbox]) -> None:
+    a, b = clients
+    message = await send(a, b)
+    key, folder = a.identity.storage_key, a.store.folder
+    a.store.close()
+    a.store = Store(folder, key)
+    assert a.store.pending(b.identity.public_key)[0].status == "stored"
+    await b.sync()
+    await a.sync()
+    assert a.store.message(message.id).status == "delivered"
+    await send(a, b, "old route")
+    old = a.identity.public_key
+    new = SigningKey.generate().verify_key.encode().hex()
+    b.store.replace_contact_key(old, b.settings.invitation(new), verified_new_key=True)
+    await b.sync()
+    assert len(b.store.messages()) == 1
+    assert a.store.pending(b.identity.public_key)
+
+
+async def test_aborted_publish_leaves_only_ciphertext(
+    clients: tuple[Mailbox, Mailbox], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = clients
+
+    def fail(*args: object) -> None:
+        raise OSError("unavailable")
+
+    monkeypatch.setattr("easymessage.mailbox_files.os.replace", fail)
+    with pytest.raises(OSError):
+        await send(a, b)
+    assert a.store.pending(b.identity.public_key)[0].status == "queued"
+    assert [p.name for p in (Path(a.settings.lan_folder) / ROOT).iterdir()] == ["box.id"]
+
+
 def test_packet_bound_to_receiver_key_filename_and_folder(clients: tuple[Mailbox, Mailbox]) -> None:
     a, b = clients
     aid, bid = a.identity.public_key, b.identity.public_key

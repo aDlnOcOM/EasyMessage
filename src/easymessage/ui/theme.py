@@ -7,6 +7,7 @@ from PySide6.QtSvg import QSvgRenderer
 from easymessage.models import Appearance
 
 ICONS = {
+    "lan": '<rect x="8" y="3" width="8" height="6" rx="1"/><path d="M12 9v4m-7 4v-4h14v4"/><rect x="2" y="17" width="6" height="4" rx="1"/><rect x="16" y="17" width="6" height="4" rx="1"/>',
     "phone": '<path d="m5 3 4 5-2 3a15 15 0 0 0 6 6l3-2 5 4-2 3C8 22 2 16 2 5Z"/>',
     "mic": '<rect x="8" y="2" width="8" height="13" rx="4"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/>',
     "mic_off": '<path d="m3 3 18 18M8 8v3a4 4 0 0 0 7 3M8 4a4 4 0 0 1 8 2v5M5 11v1a7 7 0 0 0 11 6M19 11v1M12 19v3M8 22h8"/>',

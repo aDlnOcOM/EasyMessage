@@ -5,6 +5,7 @@ import os
 import socket
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -77,6 +78,31 @@ async def test_lan_prevents_external_dial(tmp_path: Path, monkeypatch: pytest.Mo
         dial.assert_not_called()
     finally:
         await engine.stop()
+        store.close()
+
+
+async def test_lan_queue_does_not_escape_after_switch(tmp_path: Path) -> None:
+    identity = Identity(SigningKey.generate(), os.urandom(32))
+    store = Store(tmp_path, identity.storage_key)
+    peer = "aa" * 32
+    store.save_contact(Contact(peer, "Б", Endpoint("example.org", 80)))
+    store.save_settings(NetworkSettings(lan_address="192.168.1.2", lan_prefix=24))
+    service = Messenger(identity, store, lambda *_: None)
+    try:
+        await service.queue_text(peer, "local only")
+        service.settings = NetworkSettings()
+        await service.queue_text(peer, "ordinary")
+        link = SimpleNamespace(peer=peer, route="Tor", supports_profile=False, send=AsyncMock())
+        worker = asyncio.create_task(service._send_loop(link))
+        async with asyncio.timeout(5):
+            while not link.send.await_count:
+                await asyncio.sleep(0.01)
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        bodies = [call.args[0].get("text") for call in link.send.await_args_list]
+        assert "ordinary" in bodies and "local only" not in bodies
+    finally:
+        await service.stop()
         store.close()
 
 
