@@ -964,7 +964,9 @@ class MainWindow(QMainWindow):
             self._listener_ready = bool(data["ok"])
             self.mailbox_status.hide()
             self.status_label.setText(
-                f"●  Локальная сеть · {data['lan']}"
+                f"●  LAN напрямую · {data['lan']}"
+                if data.get("pinned")
+                else f"●  Локальная сеть · {data['lan']}"
                 if data.get("lan")
                 else f"●  Локальный узел · порт {data['port']}"
                 if data["ok"]

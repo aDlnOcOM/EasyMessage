@@ -15,6 +15,7 @@ from typing import Any
 from nacl.exceptions import CryptoError
 from nacl.public import PrivateKey
 
+from easymessage import windows_lan
 from easymessage.crypto import (
     Identity,
     SessionCipher,
@@ -127,6 +128,14 @@ class Messenger:
         if self.settings.lan_address:
             if not available(self.settings.lan_address, self.settings.lan_prefix):
                 raise ConnectionAbortedError("Локальная сеть недоступна")
+            if self.settings.lan_adapter:
+                return await windows_lan.connect(
+                    self.settings.lan_address,
+                    self.settings.lan_prefix,
+                    self.settings.lan_adapter,
+                    endpoint.host,
+                    endpoint.port,
+                )
             return await asyncio.wait_for(
                 asyncio.open_connection(
                     endpoint.host, endpoint.port, local_addr=(self.settings.lan_address, 0)
@@ -192,6 +201,8 @@ class Messenger:
         try:
             if settings.lan_address and not available(settings.lan_address, settings.lan_prefix):
                 raise OSError("Локальная сеть недоступна")
+            if settings.lan_adapter:
+                windows_lan.adapter(settings.lan_address, settings.lan_prefix, settings.lan_adapter)
             server = await asyncio.start_server(
                 lambda reader, writer: self._accepted(reader, writer, generation),
                 settings.bind_host,
@@ -202,7 +213,15 @@ class Messenger:
                 await server.wait_closed()
                 return
             self._server = server
-            self.emit("listener", {"ok": True, "port": settings.port, "lan": settings.lan_address})
+            self.emit(
+                "listener",
+                {
+                    "ok": True,
+                    "port": settings.port,
+                    "lan": settings.lan_address,
+                    "pinned": bool(settings.lan_adapter),
+                },
+            )
         except OSError:
             if not self._current_generation(generation):
                 return
@@ -212,7 +231,12 @@ class Messenger:
             self.emit("listener", {"ok": False, "port": self.settings.port})
         if settings.lan_address and self._server is None:
             if self._lan_retry is None or self._lan_retry.done():
-                self.emit("error", "Нет связи с локальной сетью. Повторим подключение.")
+                self.emit(
+                    "error",
+                    "Проверьте Wi-Fi или Ethernet и доступ к LAN в настройках VPN."
+                    if settings.lan_adapter
+                    else "Нет связи с локальной сетью. Повторим подключение.",
+                )
                 self._lan_retry = self._spawn(self._retry_lan_listener(generation))
             return
         await self.refresh_contacts()
@@ -475,6 +499,18 @@ class Messenger:
         ):
             writer.close()
             return
+        if self.settings.lan_adapter:
+            try:
+                windows_lan.pin(
+                    writer.get_extra_info("socket"),
+                    self.settings.lan_address,
+                    self.settings.lan_prefix,
+                    self.settings.lan_adapter,
+                    source,
+                )
+            except OSError:
+                writer.close()
+                return
         same_source = [
             w
             for w in self._admissions
@@ -654,6 +690,8 @@ class Messenger:
                     reason = (
                         "Tor не смог подключиться к собеседнику. Убедитесь, что он в сети."
                         if tor
+                        else "Нет связи по LAN. Проверьте адрес и разрешение локальной сети в VPN."
+                        if self.settings.lan_adapter
                         else "Нет связи по LAN. Проверьте сеть и адрес в карточке."
                         if self.settings.lan_address
                         else "Прямой адрес недоступен через интернет. Нужен входящий порт или Tor."

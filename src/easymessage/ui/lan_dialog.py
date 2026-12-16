@@ -7,6 +7,7 @@ from threading import Thread
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from easymessage import windows_lan
 from easymessage.lan import available, interfaces
 from easymessage.mailbox_files import probe
 from easymessage.models import NetworkSettings
@@ -25,11 +27,13 @@ from easymessage.ui.dialogs import label
 from easymessage.ui.theme import icon
 
 
-def _check_folder(result: SimpleQueue[tuple[str, str]], path: str, ip: str, prefix: int) -> None:
+def _check_folder(
+    result: SimpleQueue[tuple[str, str]], path: str, ip: str, prefix: int, guid: str
+) -> None:
     try:
         if not available(ip, prefix):
             raise ValueError("Сеть изменилась. Обновите список сетей.")
-        result.put((probe(path, ip, prefix), ""))
+        result.put((probe(path, ip, prefix, guid), ""))
     except ValueError as exc:
         result.put(("", str(exc)))
     except OSError:
@@ -64,6 +68,7 @@ class LanDialog(QDialog):
         self._timer.setInterval(100)
         self._timer.timeout.connect(self._poll)
         self._checked = ""
+        self._checked_adapter = ""
         self._busy = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 22, 26, 24)
@@ -92,6 +97,13 @@ class LanDialog(QDialog):
         self.reload.clicked.connect(self.refresh)
         row.addWidget(self.reload)
         layout.addLayout(row)
+        self.bypass = QCheckBox("Подключаться к LAN напрямую, в обход VPN и прокси")
+        self.bypass.setChecked(bool(settings.lan_adapter))
+        self.bypass.setToolTip(
+            "Только для EasyMessage. Если VPN блокирует LAN, разрешите доступ "
+            "к локальной сети в его настройках. Маршрут общей папки выбирает Windows."
+        )
+        layout.addWidget(self.bypass)
 
         layout.addWidget(label("2   Доставка сообщений"))
         self.mode = QComboBox()
@@ -180,6 +192,8 @@ class LanDialog(QDialog):
         bottom.addWidget(self.save)
         layout.addLayout(bottom)
         self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.bypass.toggled.connect(self.refresh)
+        self.bypass.toggled.connect(self._picker_mode)
         self._mode_changed()
         self.refresh()
         if settings.lan_folder and self.network.currentData() == (
@@ -187,6 +201,7 @@ class LanDialog(QDialog):
             settings.lan_prefix,
         ):
             self._checked = settings.lan_box_id
+            self._checked_adapter = settings.lan_adapter
             self._show_code()
         if settings.tor_only:
             self._error(
@@ -194,6 +209,7 @@ class LanDialog(QDialog):
             )
             self.save.setEnabled(False)
             self.mode.setEnabled(False)
+            self.bypass.setEnabled(False)
         if demo:
             self.save.setEnabled(False)
             self.test.setEnabled(False)
@@ -201,22 +217,40 @@ class LanDialog(QDialog):
 
     def refresh(self) -> None:
         """Refresh available interfaces without connecting to any peer."""
+        previous = self.network.currentData()
         self.network.clear()
         choices = [("Wi-Fi", "192.168.1.24", 24)] if self.demo else interfaces()
+        if self.bypass.isChecked() and not self.demo:
+            physical = []
+            for name, ip, bits in choices:
+                try:
+                    windows_lan.adapter(ip, bits)
+                except OSError:
+                    continue
+                physical.append((name, ip, bits))
+            choices = physical
         for name, ip, bits in choices:
             self.network.addItem(f"{name}   ·   {ip}", (ip, bits))
-            if ip == self.settings.lan_address:
+            if (ip, bits) == previous or (not previous and ip == self.settings.lan_address):
                 self.network.setCurrentIndex(self.network.count() - 1)
         if not choices:
-            self._error("Подключите Wi-Fi или кабель Ethernet и нажмите «Обновить».")
-        elif self.settings.lan_address and self.settings.lan_address not in [i[1] for i in choices]:
+            self._error(
+                windows_lan.NO_INTERFACE
+                if self.bypass.isChecked()
+                else "Подключите Wi-Fi или кабель Ethernet и нажмите «Обновить»."
+            )
+        elif (
+            not previous
+            and self.settings.lan_address
+            and self.settings.lan_address not in [i[1] for i in choices]
+        ):
             self.network.setCurrentIndex(-1)
             self._error("Прежний адрес недоступен. Выберите сеть и передайте новую карточку.")
 
     def _error(self, message: str) -> None:
         self.status.setText(message)
         self.status.setVisible(bool(message))
-        self.setMinimumHeight((605 if self.mode.currentIndex() else 418) + (64 if message else 0))
+        self.setMinimumHeight((635 if self.mode.currentIndex() else 449) + (54 if message else 0))
 
     def _invalidate(self) -> None:
         self._checked = ""
@@ -224,11 +258,16 @@ class LanDialog(QDialog):
         if not self.settings.tor_only:
             self._error("")
 
+    def _picker_mode(self) -> None:
+        # The Windows picker can access SMB before the application receives its path.
+        self.browse.setVisible(not (self.bypass.isChecked() and self.mode.currentIndex() in (2, 3)))
+
     def _mode_changed(self) -> None:
+        self._picker_mode()
         self._invalidate()
         index = self.mode.currentIndex()
         self.panel.setVisible(index > 0)
-        self.setMinimumHeight(605 if index else 418)
+        self.setMinimumHeight(635 if index else 449)
         self.guide.setText(
             (
                 "Сообщения отправятся, когда оба приложения будут открыты в одной сети.",
@@ -244,7 +283,11 @@ class LanDialog(QDialog):
         if self.sender() is self.mode:
             self.path.clear()
         if not self.network.count():
-            self._error("Подключите Wi-Fi или кабель Ethernet и нажмите «Обновить».")
+            self._error(
+                windows_lan.NO_INTERFACE
+                if self.bypass.isChecked()
+                else "Подключите Wi-Fi или кабель Ethernet и нажмите «Обновить»."
+            )
         QTimer.singleShot(0, self, self.adjustSize)
 
     def choose_folder(self) -> None:
@@ -261,6 +304,7 @@ class LanDialog(QDialog):
         self._busy = value
         for widget in (
             self.network,
+            self.bypass,
             self.mode,
             self.path,
             self.browse,
@@ -291,9 +335,15 @@ class LanDialog(QDialog):
         if self.profile in (folder, *folder.parents) or folder in self.profile.parents:
             self._error("Выберите отдельную папку за пределами профиля EasyMessage.")
             return
+        try:
+            guid = windows_lan.adapter(*network)[1] if self.bypass.isChecked() else ""
+        except OSError:
+            self._error(windows_lan.NO_INTERFACE)
+            return
+        self._checked_adapter = guid
         self._set_busy(True)
         self.box_code.setText("Проверяем доступ…")
-        Thread(target=_check_folder, args=(self._result, path, *network), daemon=True).start()
+        Thread(target=_check_folder, args=(self._result, path, *network, guid), daemon=True).start()
         self._timer.start()
         QTimer.singleShot(8000, self, self._pending_hint)
 
@@ -337,8 +387,17 @@ class LanDialog(QDialog):
             self._error("Нажмите «Проверить папку» перед подключением.")
             return
         try:
+            guid = windows_lan.adapter(*network)[1] if self.bypass.isChecked() else ""
+        except OSError:
+            self._error(windows_lan.NO_INTERFACE)
+            return
+        if shared and self._checked_adapter != guid:
+            self._error("Адаптер изменился. Проверьте папку заново.")
+            return
+        try:
             result = replace(
                 self.settings,
+                lan_adapter=guid,
                 lan_address=network[0],
                 lan_prefix=network[1],
                 lan_folder=self.path.text().strip() if shared else "",
@@ -356,6 +415,7 @@ class LanDialog(QDialog):
         """Restore the previous Internet transport and stop polling the folder."""
         self.settings = replace(
             self.settings,
+            lan_adapter="",
             lan_address="",
             lan_prefix=0,
             lan_folder="",

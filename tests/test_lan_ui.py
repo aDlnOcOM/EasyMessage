@@ -63,6 +63,31 @@ def test_setup_probes_folder_and_restores_settings(qt: QApplication, tmp_path: P
     assert reopened.settings == old
 
 
+def test_vpn_option_excludes_virtual_interfaces(
+    qt: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def physical(ip: str, bits: int) -> tuple[int, str]:
+        if ip.startswith("10."):
+            raise OSError
+        return 17, "ab" * 16
+
+    monkeypatch.setattr(
+        "easymessage.ui.lan_dialog.interfaces",
+        lambda: [("Tunnel", "10.9.0.2", 24), ("Ethernet", "192.168.1.3", 24)],
+    )
+    monkeypatch.setattr("easymessage.windows_lan.adapter", physical)
+    dlg = LanDialog(NetworkSettings(), tmp_path)
+    assert dlg.network.count() == 2
+    dlg.bypass.setChecked(True)
+    assert dlg.network.count() == 1
+    dlg.apply()
+    assert dlg.settings.lan_adapter == "ab" * 16 and dlg.settings.lan_address == "192.168.1.3"
+    restored = LanDialog(dlg.settings, tmp_path)
+    assert restored.bypass.isChecked()
+    restored.disable()
+    assert not restored.settings.lan_adapter and restored.settings.tor_enabled
+
+
 def test_first_launch_cancel_creates_no_profile(
     qt: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

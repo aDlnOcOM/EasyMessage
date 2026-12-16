@@ -404,6 +404,7 @@ class NetworkSettings:
     lan_prefix: int = 0
     lan_folder: str = ""
     lan_router: bool = False
+    lan_adapter: str = ""
     lan_box_id: str = ""
 
     def active(self) -> Self:
@@ -444,6 +445,10 @@ class NetworkSettings:
             local_interface(self.lan_address, self.lan_prefix)
             if self.tor_only:
                 raise ValueError("Сначала отключите «Только Tor» в настройках соединения.")
+        if self.lan_adapter and not (
+            self.lan_address and re.fullmatch("[0-9a-f]{32}", self.lan_adapter)
+        ):
+            raise ValueError("Выберите Wi-Fi или Ethernet для прямого доступа к LAN.")
         if (self.lan_folder or self.lan_box_id) and not (
             self.lan_address and self.lan_folder and re.fullmatch("[0-9a-f]{32}", self.lan_box_id)
         ):

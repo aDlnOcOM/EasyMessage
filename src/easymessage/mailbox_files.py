@@ -11,6 +11,7 @@ from threading import Event
 
 from easymessage.lan import same_lan
 from easymessage.transport import MAX_FRAME
+from easymessage.windows_lan import check_share
 
 ROOT = "EasyMessage-LAN-v1"
 NAME = re.compile(r"[0-9a-f]{32}-[0-9a-f]{32}\.em1")
@@ -27,7 +28,11 @@ def validate_windows_path(value: str, address: str, prefix: int) -> None:
         parts = path.drive[2:].split("\\")
         if len(parts) != 2 or not same_lan(address, prefix, parts[0]):
             raise ValueError(r"Нужен IP из выбранной сети, например \\192.168.1.10\Chat.")
-        if parts[1].lower() in {"ipc$", "pipe", "print$"} or ":" in parts[1]:
+        if (
+            parts[1].lower() in {"ipc$", "pipe", "print$"}
+            or ":" in parts[1]
+            or parts[1].endswith((" ", "."))
+        ):
             raise ValueError("Выберите обычную общую папку.")
     elif not re.fullmatch("[A-Za-z]:", path.drive):
         raise ValueError("Выберите локальный диск.")
@@ -106,8 +111,9 @@ def _publish(path: Path, data: bytes, stop: Event, *, exclusive: bool = False) -
         temp.unlink(missing_ok=True)
 
 
-def probe(folder: str, address: str, prefix: int) -> str:
+def probe(folder: str, address: str, prefix: int, adapter_id: str = "") -> str:
     """Prove create, flush, rename, read and delete permissions and pin a random folder ID."""
+    check_share(folder, address, prefix, adapter_id)
     root = _root(folder, address, prefix, create=True)
     marker = root / "box.id"
     if not marker.exists():
@@ -129,7 +135,11 @@ def probe(folder: str, address: str, prefix: int) -> str:
 class Folder:
     """Access only fixed-format packet names inside the previously checked directory."""
 
-    def __init__(self, folder: str, address: str, prefix: int, box_id: str) -> None:
+    def __init__(
+        self, folder: str, address: str, prefix: int, box_id: str, adapter_id: str = ""
+    ) -> None:
+        self.route = (folder, address, prefix, adapter_id)
+        check_share(*self.route)
         self.root = _root(folder, address, prefix, create=False)
         self.marker = bytes.fromhex(box_id)
         self.stop = Event()
@@ -138,6 +148,7 @@ class Folder:
     def _check(self) -> None:
         if self.stop.is_set():
             raise InterruptedError
+        check_share(*self.route)
         _regular(self.root, directory=True)
         if _read(self.root / "box.id", 16) != self.marker:
             raise ValueError("Папка хранилища изменилась. Проверьте её заново.")

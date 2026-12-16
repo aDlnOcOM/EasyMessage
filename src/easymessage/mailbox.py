@@ -12,6 +12,7 @@ from typing import Any
 
 from nacl.exceptions import CryptoError
 
+from easymessage import windows_lan
 from easymessage.crypto import Identity
 from easymessage.envelope import LIFETIME, Envelope
 from easymessage.lan import available
@@ -138,10 +139,14 @@ class Mailbox:
             raise ValueError("Хранилище отключено.")
         if not await asyncio.to_thread(available, cfg.lan_address, cfg.lan_prefix):
             raise ValueError("Выбранная локальная сеть недоступна.")
+        if cfg.lan_adapter:
+            await asyncio.to_thread(
+                windows_lan.adapter, cfg.lan_address, cfg.lan_prefix, cfg.lan_adapter
+            )
         self._notice = ""
         await self._refresh()
         folder = self._folder = await _storage_io(
-            Folder, cfg.lan_folder, cfg.lan_address, cfg.lan_prefix, cfg.lan_box_id
+            Folder, cfg.lan_folder, cfg.lan_address, cfg.lan_prefix, cfg.lan_box_id, cfg.lan_adapter
         )
         if self._stopped.is_set():
             folder.stop.set()

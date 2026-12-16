@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from nacl.signing import SigningKey
 
+from easymessage import windows_lan
 from easymessage.crypto import Identity
 from easymessage.engine import Messenger
 from easymessage.lan import interfaces, local_interface, same_lan
@@ -154,10 +155,18 @@ async def test_mailbox_with_non_overlapping_clients(tmp_path: Path) -> None:
             store.close()
 
 
-async def test_two_lan_clients(tmp_path: Path) -> None:
-    if not interfaces():
-        pytest.skip("No active private IPv4 interface")
-    _, address, prefix = interfaces()[0]
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_two_lan_clients(tmp_path: Path, pinned: bool) -> None:
+    guid = ""
+    for _, address, prefix in interfaces():
+        if pinned:
+            try:
+                _, guid = windows_lan.adapter(address, prefix)
+            except OSError:
+                continue
+        break
+    else:
+        pytest.skip("No matching active private IPv4 adapter")
     peers = []
     try:
         for name in ("alice", "bob"):
@@ -167,7 +176,11 @@ async def test_two_lan_clients(tmp_path: Path) -> None:
                 tcp.bind((address, 0))
                 port = tcp.getsockname()[1]
             settings = NetworkSettings(
-                lan_address=address, lan_prefix=prefix, port=port, managed_tor=True
+                lan_address=address,
+                lan_prefix=prefix,
+                port=port,
+                managed_tor=True,
+                lan_adapter=guid,
             )
             store.save_settings(settings)
             node = Messenger(identity, store, lambda *_: None)
@@ -184,6 +197,14 @@ async def test_two_lan_clients(tmp_path: Path) -> None:
                 await asyncio.sleep(0.05)
         assert bob.store.messages()[0].text == "в локальной сети"
         assert alice.links[bob.identity.public_key].route == "LAN"
+        if pinned:
+            for client in peers:
+                link = next(iter(client.links.values()))
+                sock = link.writer.get_extra_info("socket")
+                assert (
+                    sock.getsockopt(socket.IPPROTO_IP, windows_lan.IP_UNICAST_IF)
+                    == windows_lan.adapter(address, prefix, guid)[0]
+                )
     finally:
         for peer in peers:
             await peer.stop()
