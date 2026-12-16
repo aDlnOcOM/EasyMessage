@@ -105,7 +105,13 @@ class LanDialog(QDialog):
             ]
         )
         self.mode.setCurrentIndex(
-            2 if settings.lan_folder.startswith("\\\\") else 1 if settings.lan_folder else 0
+            3
+            if settings.lan_router
+            else 2
+            if settings.lan_folder.startswith("\\\\")
+            else 1
+            if settings.lan_folder
+            else 0
         )
         layout.addWidget(self.mode)
         self.guide = label("", "Muted", True)
@@ -174,8 +180,8 @@ class LanDialog(QDialog):
         bottom.addWidget(self.save)
         layout.addLayout(bottom)
         self.mode.currentIndexChanged.connect(self._mode_changed)
-        self.refresh()
         self._mode_changed()
+        self.refresh()
         if settings.lan_folder and self.network.currentData() == (
             settings.lan_address,
             settings.lan_prefix,
@@ -204,6 +210,7 @@ class LanDialog(QDialog):
         if not choices:
             self._error("Подключите Wi-Fi или кабель Ethernet и нажмите «Обновить».")
         elif self.settings.lan_address and self.settings.lan_address not in [i[1] for i in choices]:
+            self.network.setCurrentIndex(-1)
             self._error("Прежний адрес недоступен. Выберите сеть и передайте новую карточку.")
 
     def _error(self, message: str) -> None:
@@ -288,6 +295,11 @@ class LanDialog(QDialog):
         self.box_code.setText("Проверяем доступ…")
         Thread(target=_check_folder, args=(self._result, path, *network), daemon=True).start()
         self._timer.start()
+        QTimer.singleShot(8000, self, self._pending_hint)
+
+    def _pending_hint(self) -> None:
+        if self._busy:
+            self.box_code.setText("Папка не отвечает. Можно отменить настройку.")
 
     def _show_code(self) -> None:
         self.box_code.setText("Код папки  ·  " + self._checked[:8].upper())
@@ -304,6 +316,13 @@ class LanDialog(QDialog):
             self._error(error)
         else:
             self._show_code()
+            if self.mode.currentIndex() == 1:
+                address, _ = self.network.currentData()
+                share = Path(self.path.text().strip()).name
+                self.guide.setText(
+                    "Если имя общего ресурса совпадает с именем папки, на другом ПК "
+                    f"введите  \\\\{address}\\{share}"
+                )
 
     def apply(self) -> None:
         """Keep Internet preferences intact for a later return from LAN mode."""
@@ -323,6 +342,7 @@ class LanDialog(QDialog):
                 lan_address=network[0],
                 lan_prefix=network[1],
                 lan_folder=self.path.text().strip() if shared else "",
+                lan_router=self.mode.currentIndex() == 3,
                 lan_box_id=self._checked if shared else "",
             )
             result.validate()
@@ -335,6 +355,11 @@ class LanDialog(QDialog):
     def disable(self) -> None:
         """Restore the previous Internet transport and stop polling the folder."""
         self.settings = replace(
-            self.settings, lan_address="", lan_prefix=0, lan_folder="", lan_box_id=""
+            self.settings,
+            lan_address="",
+            lan_prefix=0,
+            lan_folder="",
+            lan_box_id="",
+            lan_router=False,
         )
         self.accept()

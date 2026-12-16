@@ -92,6 +92,8 @@ class Messenger:
         self._stopping = False
         self._identity_changing = False
         self._tor: ManagedTor | None = None
+        self._mailbox: Mailbox | None = None
+        self._lan_retry: asyncio.Task[Any] | None = None
         self._generation = 0
         self._settings_lock = asyncio.Lock()
         self._start_lock = asyncio.Lock()
@@ -139,6 +141,8 @@ class Messenger:
         link = self.links.get(peer)
         if link is None:
             raise ValueError("Соединение с собеседником прервано")
+        if not self._current_generation(generation):
+            raise ConnectionAbortedError("Настройки соединения изменились")
         if self.settings.tor_only or link.route == "Tor":
             if not contact.tor:
                 raise ValueError("В карточке собеседника нет onion-адреса для звонка")
@@ -200,18 +204,22 @@ class Messenger:
             self._server = server
             self.emit("listener", {"ok": True, "port": settings.port, "lan": settings.lan_address})
         except OSError:
-            logger.warning("Listener could not bind to the configured address")
-            self.emit(
-                "error",
-                "Не удалось открыть порт. Проверьте адрес, порт и другой экземпляр приложения.",
-            )
+            if not self._current_generation(generation):
+                return
+            if not settings.lan_address or self._lan_retry is None or self._lan_retry.done():
+                logger.warning("Listener could not bind to the configured address")
+                self.emit("error", "Не удалось открыть порт. Проверьте адрес и порт.")
             self.emit("listener", {"ok": False, "port": self.settings.port})
         if settings.lan_address and self._server is None:
-            self.emit("error", "Проверьте подключение и заново выберите локальную сеть.")
+            if self._lan_retry is None or self._lan_retry.done():
+                self.emit("error", "Нет связи с локальной сетью. Повторим подключение.")
+                self._lan_retry = self._spawn(self._retry_lan_listener(generation))
             return
         await self.refresh_contacts()
-        if settings.lan_address and settings.lan_folder and self._current_generation(generation):
-            mailbox = Mailbox(
+        if not self._current_generation(generation):
+            return
+        if settings.lan_address and settings.lan_folder:
+            self._mailbox = Mailbox(
                 self.identity,
                 self.store,
                 settings,
@@ -219,7 +227,7 @@ class Messenger:
                 self._budgets,
                 lambda key: key in self.links,
             )
-            self._spawn(mailbox.run())
+            self._spawn(self._mailbox.run())
         if self._server is not None and self.settings.managed_tor and self.settings.tor_enabled:
             self._spawn(self._run_tor(generation))
         elif self.settings.managed_tor and self.settings.tor_enabled:
@@ -231,6 +239,14 @@ class Messenger:
                     "reason": "Локальный порт занят. Измените TCP-порт в настройках.",
                 },
             )
+
+    async def _retry_lan_listener(self, generation: int) -> None:
+        while self._current_generation(generation) and self._server is None:
+            await asyncio.sleep(8)
+            if self._current_generation(generation) and available(
+                self.settings.lan_address, self.settings.lan_prefix
+            ):
+                await self.start()
 
     async def _run_tor(self, generation: int) -> None:
         while self._current_generation(generation):
@@ -277,12 +293,15 @@ class Messenger:
 
     async def refresh_contacts(self, *, restart: bool = False) -> None:
         """Ensure every saved contact has an independent reconnect worker."""
+        generation = self._generation
         for contact in await asyncio.to_thread(self.store.contacts):
+            if not self._current_generation(generation):
+                return
             task = self._connectors.get(contact.id)
             if restart and contact.id not in self.links and task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-            if task is None or task.done():
+            if self._current_generation(generation) and (task is None or task.done()):
                 self._connectors[contact.id] = self._spawn(self._reconnect(contact.id))
 
     async def apply_settings(self, settings: NetworkSettings) -> None:
@@ -305,6 +324,9 @@ class Messenger:
 
     async def _disconnect_network(self) -> None:
         self._generation += 1
+        if self._mailbox:
+            self._mailbox.stop()
+            self._mailbox = None
         if self._server:
             self._server.close()
             await self._server.wait_closed()
@@ -447,7 +469,10 @@ class Messenger:
             return
         address = writer.get_extra_info("peername")
         source = address[0] if address else "unknown"
-        if not self.settings.allows_host(source):
+        if not self.settings.allows_host(source) or (
+            self.settings.lan_address
+            and not available(self.settings.lan_address, self.settings.lan_prefix)
+        ):
             writer.close()
             return
         same_source = [
@@ -758,6 +783,9 @@ class Messenger:
         """Stop listener, peer tasks and streams before the profile is closed."""
         self._stopping = True
         self._generation += 1
+        if self._mailbox:
+            self._mailbox.stop()
+            self._mailbox = None
         self._abort_admissions()
         await self.voice.stop()
         if self._server:

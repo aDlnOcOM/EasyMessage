@@ -93,6 +93,10 @@ def _publish(path: Path, data: bytes, stop: Event, *, exclusive: bool = False) -
         if stop.is_set():
             raise InterruptedError
         if not exclusive:
+            with contextlib.suppress(FileNotFoundError):
+                _regular(path)
+            if stop.is_set():
+                raise InterruptedError
             os.replace(temp, path)
         elif os.name == "nt":
             os.rename(temp, path)

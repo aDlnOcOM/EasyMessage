@@ -1,11 +1,13 @@
 """Bounded store-and-forward delivery between verified contacts on a private LAN."""
 
 import asyncio
+import concurrent.futures
 import logging
 import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from threading import Event, Thread
 from typing import Any
 
 from nacl.exceptions import CryptoError
@@ -34,6 +36,22 @@ class Channel:
     outgoing: Envelope
 
 
+async def _storage_io[T](action: Callable[..., T], *args: Any) -> T:
+    """Keep slow Windows SMB calls out of the executor used by chat, voice and shutdown."""
+    result: concurrent.futures.Future[T] = concurrent.futures.Future()
+
+    def work() -> None:
+        if not result.set_running_or_notify_cancel():
+            return
+        try:
+            result.set_result(action(*args))
+        except Exception as exc:
+            result.set_exception(exc)
+
+    Thread(target=work, daemon=True, name="LAN-storage").start()
+    return await asyncio.wrap_future(result)
+
+
 class Mailbox:
     """Poll asynchronously. Only the transport loop can start a new operation."""
 
@@ -46,6 +64,7 @@ class Mailbox:
         budgets: dict[str, InboundBudget],
         online: Callable[[str], bool],
     ) -> None:
+        self._stopped = Event()
         self.identity = identity
         self.store = store
         self.settings = settings
@@ -58,33 +77,46 @@ class Mailbox:
         self._cursor = 0
         self._outstanding: dict[str, tuple[str, str]] = {}
         self._turn = 0
+        self._initialized = False
         self._last_status = ""
         self._notice = ""
+
+    def stop(self) -> None:
+        """Cancel publication even when Windows has not finished flushing a temporary file."""
+        self._stopped.set()
+        if self._folder:
+            self._folder.stop.set()
 
     async def run(self) -> None:
         """Retry disconnected shares without suspending the direct chat or voice loop."""
         try:
-            while True:
+            while not self._stopped.is_set():
                 try:
-                    status = await self.sync()
+                    async with asyncio.timeout(35):
+                        status = await self.sync()
                 except (OSError, sqlite3.Error):
+                    if self._folder:
+                        self._folder.stop.set()
                     status = "Папка недоступна. Повторим подключение."
                 except ValueError as exc:
                     status = str(exc)
                 except Exception:
                     logger.exception("LAN mailbox sync failed")
                     status = "Ошибка хранилища. Проверьте папку."
+                if self._stopped.is_set():
+                    break
                 if status != self._last_status:
                     self._last_status = status
                     self.emit("mailbox", status)
                 await asyncio.sleep(4)
         finally:
-            if self._folder:
-                self._folder.stop.set()
+            self.stop()
 
     async def _refresh(self) -> None:
         contacts = await asyncio.to_thread(self.store.contacts)
-        verified = {c.id for c in contacts if c.verified and c.lan}
+        verified = {
+            c.id for c in contacts if c.verified and c.lan and c.id != self.identity.public_key
+        }
         self._channels = {k: v for k, v in self._channels.items() if k in verified}
         for peer in verified - self._channels.keys():
             try:
@@ -100,22 +132,36 @@ class Mailbox:
     async def sync(self) -> str:
         """Perform one bounded round, independently of whether both peers are online."""
         cfg = self.settings
+        if self._stopped.is_set():
+            raise InterruptedError
         if not cfg.lan_address or cfg.tor_only or not cfg.lan_folder or not cfg.lan_box_id:
             raise ValueError("Хранилище отключено.")
         if not await asyncio.to_thread(available, cfg.lan_address, cfg.lan_prefix):
             raise ValueError("Выбранная локальная сеть недоступна.")
         self._notice = ""
         await self._refresh()
-        folder = self._folder = await asyncio.to_thread(
+        folder = self._folder = await _storage_io(
             Folder, cfg.lan_folder, cfg.lan_address, cfg.lan_prefix, cfg.lan_box_id
         )
-        files = await asyncio.to_thread(folder.scan)
+        if self._stopped.is_set():
+            folder.stop.set()
+            raise InterruptedError
+        files = await _storage_io(folder.scan)
         self._sent = {name: stamp for name, stamp in self._sent.items() if name in files}
+        if self._stopped.is_set():
+            raise InterruptedError
+        if not self._initialized:
+            for channel in self._channels.values():
+                for pending in await asyncio.to_thread(self.store.pending, channel.peer):
+                    if pending.status == "stored" and pending.mailbox_id == cfg.lan_box_id:
+                        name = channel.outgoing.name("message", pending.id)
+                        self._outstanding[name] = (channel.peer, pending.id)
+            self._initialized = True
         for name, (peer, mid) in list(self._outstanding.items())[:32]:
             record = await asyncio.to_thread(self.store.message, mid)
             if not record or record.peer_id != peer or record.status != "stored":
                 if name in files:
-                    await asyncio.to_thread(folder.remove, name)
+                    await _storage_io(folder.remove, name)
                 self._outstanding.pop(name, None)
             elif name not in files:
                 self._outstanding.pop(name, None)
@@ -154,12 +200,12 @@ class Mailbox:
             if self.online(channel.peer):
                 continue
             for message in await asyncio.to_thread(self.store.pending, channel.peer):
-                if message.mailbox_id != cfg.lan_box_id:
+                if not message.lan_only or message.mailbox_id != cfg.lan_box_id:
                     continue
                 name = channel.outgoing.name("message", message.id)
                 if time.time() - message.created >= LIFETIME:
                     if name in files:
-                        await asyncio.to_thread(folder.remove, name)
+                        await _storage_io(folder.remove, name)
                     if message.status == "stored":
                         await self._mark(message, False)
                     continue
@@ -171,6 +217,10 @@ class Mailbox:
                 if not stamp and count >= MAX_PACKETS:
                     self._notice = FULL
                     break
+                if used - (stamp[0] if stamp else 0) + message.size > MAX_BYTES:
+                    self._notice = FULL
+                    continue
+                sent += 1
                 try:
                     body = await asyncio.to_thread(encode_message, self.store, message)
                 except (OSError, CryptoError, ValueError):
@@ -178,16 +228,15 @@ class Mailbox:
                     self.emit("changed", channel.peer)
                     self._notice = "Вложение недоступно. Отправьте файл повторно."
                     continue
-                sent += 1
                 _, packet = await asyncio.to_thread(channel.outgoing.pack, body, message.created)
                 if used + len(packet) - (stamp[0] if stamp else 0) > MAX_BYTES:
                     self._notice = FULL
                     continue
                 if self.online(channel.peer):
                     break
-                await asyncio.to_thread(folder.write, name, packet)
+                await _storage_io(folder.write, name, packet)
                 try:
-                    self._sent[name] = await asyncio.to_thread(folder.stamp, name)
+                    self._sent[name] = await _storage_io(folder.stamp, name)
                 except FileNotFoundError:
                     continue
                 self._outstanding[name] = (channel.peer, message.id)
@@ -206,10 +255,10 @@ class Mailbox:
             self.emit("changed", message.peer_id)
 
     async def _receive(self, folder: Folder, name: str, channel: Channel) -> None:
-        raw = await asyncio.to_thread(folder.read, name)
+        raw = await _storage_io(folder.read, name)
         payload, expired = await asyncio.to_thread(channel.incoming.unpack, name, raw)
         if expired:
-            await asyncio.to_thread(folder.remove, name)
+            await _storage_io(folder.remove, name)
             return
         peer, kind, mid = channel.peer, payload["type"], payload["id"]
         budget = self.budgets.setdefault(peer, InboundBudget())
@@ -221,8 +270,9 @@ class Mailbox:
                 self.emit("changed", peer)
         else:
             message, data = await asyncio.to_thread(decode_message, peer, payload)
+            message.lan_only = True
             if await asyncio.to_thread(self.store.receive, message, data):
                 self.emit("received", peer)
             ack, packet = await asyncio.to_thread(channel.outgoing.pack, {"type": "ack", "id": mid})
-            await asyncio.to_thread(folder.write, ack, packet)
-        await asyncio.to_thread(folder.remove, name)
+            await _storage_io(folder.write, ack, packet)
+        await _storage_io(folder.remove, name)

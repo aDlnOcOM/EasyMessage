@@ -235,7 +235,12 @@ class Endpoint:
     port: int
 
     def __post_init__(self) -> None:
-        if not self.host or len(self.host) > 253 or any(c.isspace() for c in self.host):
+        if (
+            not isinstance(self.host, str)
+            or not self.host
+            or len(self.host) > 253
+            or any(c.isspace() for c in self.host)
+        ):
             raise ValueError("Некорректный адрес узла")
         if (
             not isinstance(self.port, int)
@@ -398,6 +403,7 @@ class NetworkSettings:
     lan_address: str = ""
     lan_prefix: int = 0
     lan_folder: str = ""
+    lan_router: bool = False
     lan_box_id: str = ""
 
     def active(self) -> Self:

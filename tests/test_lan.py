@@ -14,6 +14,7 @@ from nacl.signing import SigningKey
 from easymessage.crypto import Identity
 from easymessage.engine import Messenger
 from easymessage.lan import interfaces, local_interface, same_lan
+from easymessage.mailbox_files import probe
 from easymessage.models import Contact, Endpoint, NetworkSettings
 from easymessage.storage import Store
 
@@ -104,6 +105,53 @@ async def test_lan_queue_does_not_escape_after_switch(tmp_path: Path) -> None:
     finally:
         await service.stop()
         store.close()
+
+
+async def test_mailbox_with_non_overlapping_clients(tmp_path: Path) -> None:
+    if not interfaces():
+        pytest.skip("No active private IPv4 interface")
+    _, address, prefix = interfaces()[0]
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    box = probe(str(shared), address, prefix)
+    identities = [Identity(SigningKey.generate(), os.urandom(32)) for _ in range(2)]
+    ports = []
+    with socket.socket() as first, socket.socket() as second:
+        for sock in (first, second):
+            sock.bind((address, 0))
+            ports.append(sock.getsockname()[1])
+    for stage, index in enumerate((0, 1, 0)):
+        ident, other = identities[index], identities[1 - index]
+        store = Store(tmp_path / str(index), ident.storage_key)
+        cfg = NetworkSettings(
+            lan_address=address,
+            lan_prefix=prefix,
+            port=ports[index],
+            lan_folder=str(shared),
+            lan_box_id=box,
+        )
+        store.save_settings(cfg)
+        card = replace(cfg, port=ports[1 - index]).invitation(other.public_key)
+        store.save_contact(replace(card, verified=True))
+        synced = asyncio.Event()
+
+        def report(kind: str, data: object, signal: asyncio.Event = synced) -> None:
+            if kind == "mailbox":
+                signal.set()
+
+        client = Messenger(ident, store, report)
+        try:
+            if stage == 0:
+                await client.queue_text(other.public_key, "never online together")
+            await client.start()
+            await asyncio.wait_for(synced.wait(), 14)
+            history = store.messages()
+            assert history[0].status == ("stored" if stage == 0 else "delivered")
+            assert history[0].text == "never online together" and not client.links
+            assert len(list(shared.rglob("*.em1"))) == (0 if stage == 2 else 1)
+        finally:
+            await client.stop()
+            store.close()
 
 
 async def test_two_lan_clients(tmp_path: Path) -> None:

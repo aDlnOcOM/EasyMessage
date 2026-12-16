@@ -1,10 +1,12 @@
 """Offline exchange, malicious storage and resource controls."""
 
+import asyncio
 import os
 import time
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 
 import pytest
 from nacl.exceptions import CryptoError
@@ -260,6 +262,52 @@ def test_paths_block_remote_or_ambiguous_access(path: str) -> None:
         validate_windows_path(path, IP, 24)
     validate_windows_path(r"\\192.168.1.1\Chat", IP, 24)
     validate_windows_path(r"C:\Chat", IP, 24)
+
+
+async def test_delayed_write_cancelled_on_exit(
+    clients: tuple[Mailbox, Mailbox], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = clients
+    entered, release, left = Event(), Event(), Event()
+    original = Folder.write
+
+    def delay(folder: Folder, name: str, packet: bytes) -> None:
+        entered.set()
+        try:
+            release.wait(6)
+            original(folder, name, packet)
+        finally:
+            left.set()
+
+    monkeypatch.setattr(Folder, "write", delay)
+    engine = Messenger(a.identity, a.store, a.emit)
+    await engine.queue_text(b.identity.public_key, "cancel")
+    task = asyncio.create_task(a.run())
+    try:
+        assert await asyncio.to_thread(entered.wait, 4)
+        a.stop()
+        task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
+    finally:
+        release.set()
+        await asyncio.to_thread(left.wait, 3)
+    assert not packets(a)
+    assert a.store.pending(b.identity.public_key)[0].status == "queued"
+
+
+async def test_full_folder_recovers(
+    clients: tuple[Mailbox, Mailbox], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = clients
+    with monkeypatch.context() as patch:
+        patch.setattr("easymessage.mailbox.MAX_BYTES", 1)
+        msg = await send(a, b)
+        assert msg.status == "queued" and not packets(a)
+    await a.sync()
+    assert a.store.message(msg.id).status == "stored"
+    await b.sync()
+    await a.sync()
+    assert not a.store.pending(b.identity.public_key)
 
 
 def test_probe_is_repeatable_and_names_are_bounded(tmp_path: Path) -> None:

@@ -556,7 +556,7 @@ class MainWindow(QMainWindow):
                 ("02  /  ПРОВЕРЬТЕ КЛЮЧИ", "Сравните отпечатки по доверенному каналу."),
                 (
                     "03  /  ОБЩАЙТЕСЬ НАПРЯМУЮ",
-                    "Если прямой путь недоступен, поможет настроенный Tor.",
+                    "В локальной сети можно включить доставку через общую папку.",
                 ),
             ]:
                 self.details_layout.addWidget(label(title, "Eyebrow"))
@@ -976,9 +976,11 @@ class MainWindow(QMainWindow):
             if not self._history_timer.isActive():
                 self._history_timer.start()
         elif kind in {"changed", "received"}:
-            if kind == "received" and data != self.peer:
-                self.unread[data] = self.unread.get(data, 0) + 1
-                QApplication.alert(self, 1500)
+            if kind == "received":
+                if data != self.peer:
+                    self.unread[data] = self.unread.get(data, 0) + 1
+                if data != self.peer or not self.isActiveWindow() or self.isMinimized():
+                    QApplication.alert(self, 5000)
             if not self._history_timer.isActive():
                 self._history_timer.start()
 
