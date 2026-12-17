@@ -8,6 +8,25 @@ class ReceiveLimitError(ValueError):
     """Incoming data cannot be accepted under the local resource policy."""
 
 
+class AttachmentPacer:
+    """Keep outgoing batches below the receiver's rolling file and byte limits."""
+
+    def __init__(self) -> None:
+        self.sent: deque[tuple[float, int]] = deque()
+
+    def available(self, size: int) -> bool:
+        """Reserve room for text, acknowledgements and control frames between files."""
+        now = time.monotonic()
+        while self.sent and self.sent[0][0] <= now - 61:
+            self.sent.popleft()
+        # Payloads are base64 encoded. 21 MiB of files uses about 28 MiB on the wire.
+        return len(self.sent) < 8 and sum(item[1] for item in self.sent) + size <= 21 * 1024**2
+
+    def record(self, size: int) -> None:
+        """Start the window at the end of the write, including on slow links."""
+        self.sent.append((time.monotonic(), size))
+
+
 class InboundBudget:
     """Apply a rolling one-minute budget before decoding attachments or updating UI."""
 

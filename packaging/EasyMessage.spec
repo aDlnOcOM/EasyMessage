@@ -34,16 +34,15 @@ analysis = Analysis(
     excludes=[
         "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",
         "PySide6.QtWebEngineQuick", "PySide6.QtQml", "PySide6.QtQuick",
-        "PySide6.QtQuickWidgets", "PySide6.QtPdf", "PySide6.QtPdfWidgets",
+        "PySide6.QtQuickWidgets", "PySide6.QtPdfWidgets",
         "PySide6.QtTest", "tkinter", "unittest", "pytest", "mypy", "ruff",
         "av",
     ],
     noarchive=False,
     optimize=1,
 )
-# Qt's generic plugin hooks pull in PDF/QML via optional image and input plugins.
-# Those plugins are not part of this Widgets-only messenger.
-unused_qt = {"Qt6Pdf.dll", "Qt6Qml.dll", "Qt6QmlMeta.dll", "Qt6QmlModels.dll",
+# Use QtPdf directly on explicit preview. Exclude the generic PDF image plugin and QML.
+unused_qt = {"Qt6Qml.dll", "Qt6QmlMeta.dll", "Qt6QmlModels.dll",
              "Qt6QmlWorkerScript.dll", "Qt6Quick.dll", "Qt6VirtualKeyboard.dll",
              "qpdf.dll", "qtvirtualkeyboardplugin.dll", "qopensslbackend.dll"}
 analysis.binaries = [entry for entry in analysis.binaries

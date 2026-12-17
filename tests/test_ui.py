@@ -21,9 +21,11 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton
 
 from easymessage.app import seed_demo
+from easymessage.attachments import Selection
 from easymessage.crypto import Identity
-from easymessage.models import Contact, NetworkSettings
+from easymessage.models import Contact, Message, NetworkSettings
 from easymessage.storage import Store
+from easymessage.ui.attachments import DropArea
 from easymessage.ui.cards import ConfirmContactKeyDialog, MyCardDialog
 from easymessage.ui.dialogs import ContactDialog, VerifyDialog
 from easymessage.ui.file_dialog import choose_file
@@ -195,18 +197,37 @@ def test_save_picker_decrypts_only_after_confirmation(
         assert not destination.exists()
 
 
+def test_multiple_picker_returns_confirmed_files_only(
+    window: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtCore import QUrl
+
+    paths = [tmp_path / "one.txt", tmp_path / "two.md"]
+    results: list[list[Path]] = []
+    dialog = choose_file(window, "Прикрепить", results.append, multiple=True)
+    assert dialog.fileMode() == QFileDialog.FileMode.ExistingFiles
+    urls = [QUrl.fromLocalFile(str(path)) for path in paths]
+    monkeypatch.setattr(dialog, "selectedUrls", lambda: urls)
+    dialog.finished.emit(QFileDialog.DialogCode.Accepted)
+    assert results == [paths]
+    dialog.hide()
+
+
 def test_attachment_picker_keeps_original_recipient(
     window: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    callbacks: list[Callable[[Path], None]] = []
+    callbacks: list[Callable[[list[Path]], None]] = []
 
-    def open_picker(parent: object, title: str, selected: Callable[[Path], None]) -> None:
+    def open_picker(
+        parent: object, title: str, selected: Callable[[list[Path]], None], *, multiple: bool
+    ) -> None:
+        assert multiple
         callbacks.append(selected)
 
     def submit(coroutine: Coroutine[Any, Any, Any]) -> None:
         asyncio.run(coroutine)
 
-    queue_file = AsyncMock()
+    queue_files = AsyncMock()
     window.contact_list.setCurrentRow(0)
     original_peer = window.peer
     monkeypatch.setattr("easymessage.ui.window.choose_file", open_picker)
@@ -214,14 +235,70 @@ def test_attachment_picker_keeps_original_recipient(
         window,
         "bridge",
         SimpleNamespace(
-            engine=SimpleNamespace(queue_file=queue_file),
+            engine=SimpleNamespace(queue_files=queue_files),
             submit=submit,
         ),
     )
     window.attach_file()
     window.contact_list.setCurrentRow(1)
-    callbacks[0](tmp_path / "file.txt")
-    queue_file.assert_awaited_once_with(original_peer, tmp_path / "file.txt")
+    path = tmp_path / "file.txt"
+    path.write_bytes(b"original")
+    callbacks[0]([path])
+    queue_files.assert_not_awaited()
+    assert window._review
+    window._review.send.click()
+    queue_files.assert_awaited_once_with(original_peer, (Selection.inspect(path),))
+
+
+def test_drop_into_chat_preserves_draft_and_requires_review(
+    window: MainWindow, tmp_path: Path, app: QApplication
+) -> None:
+    from PySide6.QtCore import QMimeData, QPointF, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+
+    window.contact_list.setCurrentRow(0)
+    window.composer.setPlainText("unsent text")
+    path = tmp_path / "file.md"
+    path.write_bytes(b"# Local file")
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(path))])
+    args = (
+        QPointF(10, 10),
+        Qt.DropAction.CopyAction,
+        mime,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    area = window.findChild(DropArea)
+    assert area and area.acceptDrops() and not window.composer.viewport().acceptDrops()
+    enter = QDragEnterEvent(*args)
+    app.sendEvent(area, enter)
+    assert enter.isAccepted() and area.hint.isVisible()
+    drop = QDropEvent(*args)
+    app.sendEvent(area, drop)
+    assert drop.isAccepted() and window._review and window._review.isVisible()
+    assert [item.path for item in window._review.items] == [path]
+    window._review.reject()
+    assert window.composer.toPlainText() == "unsent text"
+    assert not window.store.messages() and not window._review
+
+
+def test_preview_reauthenticates_and_never_saves_plaintext(window: MainWindow) -> None:
+    window.contact_list.setCurrentRow(0)
+    data = b"# Private message"
+    blob = window.store.save_blob(data)
+    message = Message(window.peer, kind="file", filename="note.md", blob_id=blob, size=len(data))
+    window.store.save_message(message)
+    before = set(window.store.folder.rglob("*"))
+    bubble = window._bubble(message)
+    next(b for b in bubble.findChildren(QPushButton) if b.text() == "Просмотр").click()
+    assert window._preview and window._preview.isVisible()
+    window._preview.close()
+    assert not window._preview and before == set(window.store.folder.rglob("*"))
+    (window.store.blobs / blob).write_bytes(b"invalid")
+    window.preview_attachment(message)
+    assert not window._preview and window.toast.isVisible()
+    bubble.deleteLater()
 
 
 def test_avatar_picker_loads_photo_only_after_selection(

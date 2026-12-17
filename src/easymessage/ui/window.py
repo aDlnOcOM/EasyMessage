@@ -1,7 +1,7 @@
 """Three-pane, keyboard-friendly messenger window with real domain actions."""
 
 import sqlite3
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -38,9 +38,11 @@ from PySide6.QtWidgets import (
 )
 
 from easymessage import __version__
+from easymessage.attachments import MAX_BATCH
 from easymessage.crypto import Identity
 from easymessage.models import MAX_TEXT_SIZE, Contact, LocalProfile, Message, fingerprint
 from easymessage.storage import Store
+from easymessage.ui.attachments import AttachmentReview, DropArea, attachment_card
 from easymessage.ui.audio_dialog import AudioDialog
 from easymessage.ui.audio_runtime import AudioRuntime
 from easymessage.ui.bridge import Bridge
@@ -49,6 +51,7 @@ from easymessage.ui.cards import ConfirmContactKeyDialog, MyCardDialog
 from easymessage.ui.dialogs import ContactDialog, SettingsDialog, VerifyDialog, label
 from easymessage.ui.file_dialog import choose_file
 from easymessage.ui.lan_dialog import LanDialog
+from easymessage.ui.previews import PreviewDialog, raster_image
 from easymessage.ui.profile_editor import ProfileEditor
 from easymessage.ui.profile_widgets import AvatarLabel, ProfileCard, avatar_pixmap
 from easymessage.ui.theme import contrast_text, icon, stylesheet
@@ -87,6 +90,8 @@ class Composer(QTextEdit):
         self.send = send
         self.setObjectName("Input")
         self.setAcceptRichText(False)
+        self.setAcceptDrops(False)
+        self.viewport().setAcceptDrops(False)
         self.setPlaceholderText("Сообщение")
         self.setFixedHeight(58)
         self.setTabChangesFocus(True)
@@ -141,6 +146,9 @@ class MainWindow(QMainWindow):
         self.demo = demo
         self._closing = False
         self._pending_texts: set[str] = set()
+        self._review: AttachmentReview | None = None
+        self._preview: PreviewDialog | None = None
+        self._thumbnails: OrderedDict[tuple[str, str, str], QPixmap] = OrderedDict()
         self._rendered_peer: str | None = None
         self._rendered_query = ""
         self._render_generation = 0
@@ -322,7 +330,7 @@ class MainWindow(QMainWindow):
         return frame
 
     def _center(self) -> QWidget:
-        frame = QWidget()
+        frame = DropArea(self._drop_target, self._review_files)
         layout = QVBoxLayout(frame)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -364,6 +372,7 @@ class MainWindow(QMainWindow):
         self.call_bar.settings_requested.connect(self.audio_settings)
         layout.addWidget(self.call_bar)
         self.message_search = QLineEdit()
+        self.message_search.setAcceptDrops(False)
         self.message_search.setPlaceholderText("Найти в сообщениях и именах файлов…")
         self.message_search.addAction(icon("search"), QLineEdit.ActionPosition.LeadingPosition)
         close_action = self.message_search.addAction(
@@ -415,7 +424,9 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout(self.composer_frame)
         row.setContentsMargins(9, 7, 9, 7)
         row.setSpacing(7)
-        self.attach = button("attach", "Отправить изображение или файл · до 8 МБ", self.attach_file)
+        self.attach = button(
+            "attach", f"Прикрепить или перетащить до {MAX_BATCH} файлов по 8 МБ", self.attach_file
+        )
         row.addWidget(self.attach)
         self.composer = Composer(self.send_text)
         self.composer.textChanged.connect(self._composer_changed)
@@ -787,31 +798,14 @@ class MainWindow(QMainWindow):
             body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             layout.addWidget(body)
         else:
-            if message.kind == "image":
-                try:
-                    pixmap = QPixmap()
-                    pixmap.loadFromData(self.store.read_blob(message.blob_id, message.content_hash))
-                    if not pixmap.isNull():
-                        preview = QLabel()
-                        preview.setPixmap(
-                            pixmap.scaled(
-                                330,
-                                185,
-                                Qt.AspectRatioMode.KeepAspectRatio,
-                                Qt.TransformationMode.SmoothTransformation,
-                            )
-                        )
-                        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                        layout.addWidget(preview)
-                except (ValueError, OSError, CryptoError):
-                    pass
-            download = QPushButton(message.filename)
-            download.setToolTip("Сохранить файл…")
-            download.setIcon(icon("image" if message.kind == "image" else "file", "#c6dcb4"))
-            download.setStyleSheet("text-align: left; padding: 3px 0; font-weight: 600;")
-            download.clicked.connect(lambda checked=False, m=message: self.save_attachment(m))
-            layout.addWidget(download)
-            layout.addWidget(label(f"{message.size / 1024:.1f} КБ  ·  Сохранить ↓", "Muted"))
+            attachment_card(
+                layout,
+                message.filename,
+                message.size,
+                lambda: self._thumbnail(message),
+                lambda: self.preview_attachment(message),
+                lambda: self.save_attachment(message),
+            )
         footer = datetime.fromtimestamp(message.created).strftime("%H:%M")
         if message.outgoing:
             footer += "  ·  " + {
@@ -889,6 +883,18 @@ class MainWindow(QMainWindow):
                     QTimer.singleShot(0, self, self.my_card)
                 elif self._listener_ready:
                     self.notify("Настройки применены")
+        elif kind == "files_saved":
+            failures = data["failed"]
+            if failures:
+                first, reason = failures[0]
+                saved = len(data["files"]) - len(failures)
+                self.notify(
+                    f"В очереди {saved} из {len(data['files'])}. "
+                    f"Не добавлено — {len(failures)}. {first.path.name[:42]} · {reason}",
+                    error=True,
+                )
+            elif data["peer"] != self.peer:
+                self.notify(f"Файлов в очереди — {len(data['files'])}.")
         elif kind == "text_saved":
             self._pending_texts.discard(data["peer"])
             if data["success"]:
@@ -914,6 +920,10 @@ class MainWindow(QMainWindow):
             name = (
                 self.contacts[data["peer"]].name if data["peer"] in self.contacts else "Собеседник"
             )
+            if state in {"incoming", "connecting", "active"}:
+                for viewer in (self._preview, self._review.viewer if self._review else None):
+                    if viewer and viewer.player and viewer.player.isPlaying():
+                        viewer.player.pause()
             self.call_bar.show_call(data, name)
             if data["state"] == "ended":
                 if self.bridge:
@@ -1309,21 +1319,94 @@ class MainWindow(QMainWindow):
             self.composer.clear()
             self.drafts.pop(self.peer, None)
 
-    def attach_file(self) -> None:
-        """Choose an attachment; it is never executed or opened automatically."""
-        if not self.peer:
-            return
-        peer = self.peer
+    def _drop_target(self) -> str | None:
+        if self._closing or self._identity_operation or self._review:
+            return None
+        return self.peer
 
-        def selected(path: Path) -> None:
-            if self._closing:
+    def attach_file(self) -> None:
+        """Choose one or more files for the contact selected when the picker opened."""
+        peer = self._drop_target()
+        if peer:
+            choose_file(
+                self,
+                "Прикрепить файлы",
+                lambda paths: self._review_files(peer, paths),
+                multiple=True,
+            )
+
+    def _review_files(self, peer: str, paths: list[Path]) -> None:
+        if self._closing or self._review:
+            return
+        contact = self.contacts.get(peer)
+        if self._identity_operation or not contact:
+            self.notify("Контакт изменился. Выберите собеседника заново.", error=True)
+            return
+        if self._preview:
+            self._preview.reject()
+        try:
+            review = AttachmentReview(contact.name, paths, self)
+        except ValueError as exc:
+            self.notify(str(exc), error=True)
+            return
+        self._review = review
+
+        def submit() -> None:
+            if self._closing or not review.items:
                 return
-            if self.bridge:
-                self.bridge.submit(self.bridge.engine.queue_file(peer, path))
+            if self._identity_operation or peer not in self.contacts:
+                self.notify("Контакт изменился. Выберите собеседника заново.", error=True)
+            elif self.bridge:
+                self.bridge.submit(self.bridge.engine.queue_files(peer, tuple(review.items)))
             else:
                 self.notify("В демонстрации передача файлов отключена.")
 
-        choose_file(self, "Отправить изображение или файл", selected)
+        def finished() -> None:
+            self._review = None
+            review.deleteLater()
+
+        review.accepted.connect(submit)
+        review.finished.connect(finished)
+        review.open()
+
+    def _thumbnail(self, message: Message) -> QPixmap:
+        key = (message.blob_id, message.content_hash, message.filename)
+        if self._closing:
+            return QPixmap()
+        if key in self._thumbnails:
+            self._thumbnails.move_to_end(key)
+            return self._thumbnails[key]
+        try:
+            data = self.store.read_blob(message.blob_id, message.content_hash)
+            still = raster_image(message.filename, data, QSize(302, 164))
+        except (OSError, ValueError, CryptoError):
+            return QPixmap()
+        pixmap = QPixmap.fromImage(still)
+        self._thumbnails[key] = pixmap
+        if len(self._thumbnails) > 24:
+            self._thumbnails.popitem(last=False)
+        return pixmap
+
+    def preview_attachment(self, message: Message) -> None:
+        """Authenticate a local blob before opening a single memory-backed viewer."""
+        if self._closing:
+            return
+        try:
+            data = self.store.read_blob(message.blob_id, message.content_hash)
+        except (OSError, ValueError, CryptoError):
+            self.notify("Файл недоступен или повреждён.", error=True)
+            return
+        if self._preview:
+            self._preview.reject()
+        viewer = PreviewDialog(message.filename, data, self, lambda: self.save_attachment(message))
+        self._preview = viewer
+
+        def finished() -> None:
+            self._preview = None
+            viewer.deleteLater()
+
+        viewer.finished.connect(finished)
+        viewer.show()
 
     def save_attachment(self, message: Message) -> None:
         """Decrypt an attachment only to the destination explicitly chosen by the user."""
@@ -1365,6 +1448,11 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         """Flush networking and history before closing the unlocked profile."""
         self._closing = True
+        if self._preview:
+            self._preview.reject()
+        if self._review:
+            self._review.reject()
+        self._thumbnails.clear()
         self._toast_timer.stop()
         self._history_timer.stop()
         self.audio.shutdown()

@@ -18,6 +18,7 @@ from PySide6.QtGui import (
     QImageReader,
     QLinearGradient,
     QPainter,
+    QPdfWriter,
     QPolygon,
 )
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -36,6 +37,7 @@ from easymessage.ui.audio_dialog import AudioDialog
 from easymessage.ui.cards import MyCardDialog
 from easymessage.ui.dialogs import ProfileDialog
 from easymessage.ui.lan_dialog import LanDialog
+from easymessage.ui.previews import PreviewDialog
 from easymessage.ui.profile_editor import ProfileEditor
 from easymessage.ui.profile_widgets import normalize_avatar
 from easymessage.ui.theme import STYLESHEET
@@ -106,7 +108,7 @@ def seed_demo(store: Store) -> None:
                 created=start + index * 130,
             )
         )
-    data = "Парк → набережная → кофейня. Суббота, 11:00.".encode()
+    data = "# Прогулка\n\n**Суббота, 11:00**\n\n1. Парк\n2. Набережная\n3. Кофейня".encode()
     picture = _demo_landscape()
     picture_blob = store.save_blob(picture)
     store.save_message(
@@ -126,7 +128,7 @@ def seed_demo(store: Store) -> None:
         Message(
             contacts[0].id,
             kind="file",
-            filename="Маршрут.txt",
+            filename="Маршрут.md",
             size=len(data),
             blob_id=blob,
             outgoing=False,
@@ -196,6 +198,27 @@ def _demo_landscape() -> bytes:
     return buffer.data().data()
 
 
+def _demo_pdf() -> bytes:
+    """Generate two known pages in memory for the frozen viewer smoke test."""
+    buffer = QBuffer()
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    writer = QPdfWriter(buffer)
+    writer.setResolution(96)
+    painter = QPainter(writer)
+    for index, title in enumerate(("Прогулка в субботу", "Встреча у набережной")):
+        if index:
+            writer.newPage()
+        painter.setPen(QColor("#214c34"))
+        painter.setFont(QFont("Segoe UI", 27, QFont.Weight.Bold))
+        painter.drawText(50, 110, title)
+        painter.setFont(QFont("Segoe UI", 17))
+        painter.drawText(50, 175, "11:00   /   Парк, набережная и кофейня")
+        painter.drawImage(50, 230, QImage.fromData(_demo_landscape()))
+    painter.end()
+    del writer
+    return buffer.data().data()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the Windows desktop app or render an isolated, network-disabled preview."""
     parser = argparse.ArgumentParser(description="EasyMessage · приватный P2P-мессенджер")
@@ -213,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--preview-call", action="store_true", help="Макет голосового звонка без микрофона"
     )
+    parser.add_argument("--preview-pdf", action="store_true", help="Просмотр PDF в демо")
     parser.add_argument("--preview-lan", action="store_true", help="Локальная сеть в демо")
     parser.add_argument("--preview-card", action="store_true", help="Моя карточка в демо")
     parser.add_argument(
@@ -241,9 +265,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.preview_profile and not args.demo:
         parser.error("--preview-profile требует --demo")
     if (
-        args.preview_audio or args.preview_call or args.preview_card or args.preview_lan
+        args.preview_audio
+        or args.preview_call
+        or args.preview_card
+        or args.preview_lan
+        or args.preview_pdf
     ) and not args.demo:
-        parser.error("Аудиопревью требует --demo")
+        parser.error("Просмотр требует --demo")
     if (
         sum(
             bool(value)
@@ -252,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.preview_profile,
                 args.preview_card,
                 args.preview_lan,
+                args.preview_pdf,
             )
         )
         > 1
@@ -312,7 +341,12 @@ def main(argv: list[str] | None = None) -> int:
             QTimer.singleShot(0, window, window.my_card)
         if args.demo and not args.empty:
             window.contact_list.setCurrentRow(0)
-        preview: ProfileEditor | AudioDialog | MyCardDialog | LanDialog | None = None
+        preview: ProfileEditor | AudioDialog | MyCardDialog | LanDialog | PreviewDialog | None = (
+            None
+        )
+        if args.preview_pdf:
+            preview = PreviewDialog("Маршрут.pdf", _demo_pdf(), window)
+            preview.show()
         if args.preview_profile:
             preview = ProfileEditor(store.profile(), identity.public_key, window)
             if args.preview_profile == "appearance":
@@ -344,6 +378,12 @@ def main(argv: list[str] | None = None) -> int:
 
             def capture() -> None:
                 args.screenshot.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(preview, PreviewDialog) and (
+                    preview.image.isNull() or not preview.pdf or preview.pdf.pageCount() != 2
+                ):
+                    logger.error("PDF preview failed")
+                    app.exit(1)
+                    return
                 target = preview or window
                 if not target.grab().save(str(args.screenshot)):
                     logger.error("Failed to save preview screenshot")

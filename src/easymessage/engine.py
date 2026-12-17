@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import logging
 import secrets
+import sqlite3
 import time
 from collections import OrderedDict
 from collections.abc import Callable
@@ -16,6 +17,7 @@ from nacl.exceptions import CryptoError
 from nacl.public import PrivateKey
 
 from easymessage import windows_lan
+from easymessage.attachments import MAX_BATCH, Selection, preview_kind
 from easymessage.crypto import (
     Identity,
     SessionCipher,
@@ -23,11 +25,10 @@ from easymessage.crypto import (
     verify_handshake,
 )
 from easymessage.lan import available
-from easymessage.limits import InboundBudget, ReceiveLimitError
+from easymessage.limits import AttachmentPacer, InboundBudget, ReceiveLimitError
 from easymessage.mailbox import Mailbox
 from easymessage.messages import decode_message, encode_message
 from easymessage.models import (
-    MAX_FILE_SIZE,
     MAX_TEXT_SIZE,
     Contact,
     Endpoint,
@@ -100,6 +101,7 @@ class Messenger:
         self._start_lock = asyncio.Lock()
         self._admissions: OrderedDict[asyncio.StreamWriter, asyncio.Task[Any]] = OrderedDict()
         self._budgets: dict[str, InboundBudget] = {}
+        self._outgoing_files: dict[str, AttachmentPacer] = {}
         self._limit_notices: set[str] = set()
         self.voice = VoiceService(
             self._send_call_signal,
@@ -435,20 +437,46 @@ class Messenger:
         self.emit("changed", peer)
 
     async def queue_file(self, peer: str, path: Path) -> None:
-        """Read a bounded file off the UI thread and enqueue its encrypted blob."""
-        settings = self.settings
+        """Queue a single local file with the same checks as a reviewed selection."""
+        generation = self._generation
+        selection = await asyncio.to_thread(Selection.inspect, path)
         peer = (await self._require_peer(peer, resolve_alias=True)).id
+        await self._queue_selection(peer, selection, generation)
 
-        def load() -> bytes:
-            with path.open("rb") as stream:
-                data = stream.read(MAX_FILE_SIZE + 1)
-            if len(data) > MAX_FILE_SIZE:
-                raise ValueError("В первом релизе размер файла ограничен 8 МБ")
-            return data
+    async def queue_files(self, peer: str, files: tuple[Selection, ...]) -> None:
+        """Persist a bounded batch in order, keeping failed items available to retry."""
+        if not 1 <= len(files) <= MAX_BATCH:
+            raise ValueError(f"Выберите от 1 до {MAX_BATCH} файлов.")
+        generation = self._generation
+        failed = []
+        for item in files:
+            if self._stopping:
+                return
+            try:
+                if not self._current_generation(generation):
+                    raise ValueError("Настройки изменились. Повторите отправку.")
+                await self._queue_selection(peer, item, generation)
+            except (ValueError, OSError, sqlite3.Error, CryptoError) as exc:
+                reason = (
+                    str(exc)
+                    if isinstance(exc, ValueError)
+                    else "Проверьте доступ к файлу и место на диске."
+                )
+                failed.append((item, reason))
+        self.emit("files_saved", {"peer": peer, "files": files, "failed": failed})
 
-        data = await asyncio.to_thread(load)
-        blob_id = await asyncio.to_thread(self.store.save_blob, data)
-        kind = "image" if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} else "file"
+    async def _queue_selection(self, peer: str, selection: Selection, generation: int) -> None:
+        data = await asyncio.to_thread(selection.read)
+        async with self._settings_lock:
+            if not self._current_generation(generation):
+                raise ValueError("Настройки изменились. Повторите отправку.")
+            await self._require_peer(peer)
+            await asyncio.to_thread(self._store_file, peer, selection.path, data, self.settings)
+        self.emit("changed", peer)
+
+    def _store_file(self, peer: str, path: Path, data: bytes, settings: NetworkSettings) -> None:
+        blob_id = self.store.save_blob(data)
+        kind = "image" if preview_kind(path.name) in {"image", "gif"} else "file"
         message = Message(
             peer,
             kind=kind,
@@ -459,11 +487,10 @@ class Messenger:
             lan_only=bool(settings.lan_address),
         )
         try:
-            await asyncio.to_thread(self.store.save_message, message)
+            self.store.save_message(message)
         except Exception:
-            await asyncio.to_thread(self.store.discard_blob, blob_id)
+            self.store.discard_blob(blob_id)
             raise
-        self.emit("changed", peer)
 
     async def _require_peer(self, peer: str, *, resolve_alias: bool = False) -> Contact:
         if resolve_alias:
@@ -773,6 +800,7 @@ class Messenger:
 
     async def _send_loop(self, link: Link) -> None:
         sent: dict[str, float] = {}
+        pacer = self._outgoing_files.setdefault(link.peer, AttachmentPacer())
         last_ping = 0.0
         last_profile = b""
         try:
@@ -785,10 +813,14 @@ class Messenger:
                         await link.send({"type": "profile", "profile": shared})
                         last_profile = digest
                 pending = await asyncio.to_thread(self.store.pending, link.peer)
+                files_paused = False
                 for message in pending:
                     if message.lan_only and link.route != "LAN":
                         continue
                     if time.monotonic() - sent.get(message.id, -100) < 12:
+                        continue
+                    if message.blob_id and (files_paused or not pacer.available(message.size)):
+                        files_paused = True
                         continue
                     try:
                         payload = await asyncio.to_thread(encode_message, self.store, message)
@@ -798,6 +830,8 @@ class Messenger:
                         self.emit("error", "Вложение недоступно. Отправьте файл повторно.")
                         continue
                     await link.send(payload)
+                    if message.blob_id:
+                        pacer.record(message.size)
                     sent[message.id] = time.monotonic()
                 pending_ids = {m.id for m in pending}
                 sent = {key: value for key, value in sent.items() if key in pending_ids}

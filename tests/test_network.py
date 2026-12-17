@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from nacl.signing import SigningKey
 
+from easymessage.attachments import Selection
 from easymessage.crypto import Identity
 from easymessage.engine import Messenger
 from easymessage.models import (
@@ -63,6 +64,51 @@ async def peers(tmp_path: Path) -> AsyncIterator[tuple[Any, Any]]:
         await bob[2].stop()
         alice[1].close()
         bob[1].close()
+
+
+async def test_reviewed_batch_queues_and_delivers_only_unchanged_files(
+    peers: tuple[Any, Any], tmp_path: Path
+) -> None:
+    (_, astore, alice), (bi, bstore, bob) = peers
+    events = []
+    alice.emit = lambda kind, value: events.append((kind, value))
+    paths = [tmp_path / name for name in ("one.md", "changed.bin", "two.gif", "three.pdf")]
+    for path in paths:
+        path.write_bytes(os.urandom(1536))
+    files = tuple(Selection.inspect(path) for path in paths)
+    paths[1].write_bytes(b"replaced after confirmation")
+    await alice.queue_files(bi.public_key, files)
+    kind, result = events[-1]
+    assert kind == "files_saved" and [f for f, _ in result["failed"]] == [files[1]]
+    assert [m.filename for m in astore.pending(bi.public_key)] == ["one.md", "two.gif", "three.pdf"]
+    await alice.start()
+    await bob.start()
+    await until(lambda: len(bstore.messages()) == 3 and not astore.pending(bi.public_key))
+    for message in bstore.messages():
+        data = (tmp_path / message.filename).read_bytes()
+        assert bstore.read_blob(message.blob_id, message.content_hash) == data
+        assert data not in (bstore.blobs / message.blob_id).read_bytes()
+
+
+async def test_batched_files_leave_room_for_text(peers: tuple[Any, Any], tmp_path: Path) -> None:
+    (_, astore, alice), (bi, bstore, bob) = peers
+    items = []
+    for index in range(10):
+        file = tmp_path / f"{index}.txt"
+        file.write_bytes(b"test")
+        items.append(Selection.inspect(file))
+    await alice.queue_files(bi.public_key, tuple(items))
+    await alice.queue_text(bi.public_key, "after the batch")
+    await alice.start()
+    await bob.start()
+    await until(lambda: len(bstore.messages()) >= 9 and len(astore.pending(bi.public_key)) == 2)
+    assert any(m.text == "after the batch" for m in bstore.messages())
+    link = alice.links[bi.public_key]
+    # Advance the rolling attachment windows on both sides without sleeping for a minute.
+    alice._outgoing_files[bi.public_key].sent.clear()
+    bob._budgets[alice.identity.public_key].events.clear()
+    await until(lambda: len(bstore.messages()) == 11 and not astore.pending(bi.public_key))
+    assert alice.links[bi.public_key] is link
 
 
 async def test_text_files_images_and_reconnect(peers: tuple[Any, Any], tmp_path: Path) -> None:
